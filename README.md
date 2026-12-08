@@ -17,7 +17,7 @@
 [![发布附件累计下载次数](https://img.shields.io/github/downloads/PowerT-0704/EzQR-Tools/total?style=flat-square&color=526edb)](https://github.com/PowerT-0704/EzQR-Tools/releases)
 [![GitHub](https://img.shields.io/badge/GitHub-PowerT--0704-24292f?style=flat-square&logo=github)](https://github.com/PowerT-0704/EzQR-Tools)
 
-<sub>CDUT 学生项目 · 非官方工具 · Windows x64 · <a href="https://w3f7-ezqr-tool.netlify.app/">项目官网</a></sub>
+<sub>CDUT 学生项目 · 非官方工具 · Windows x64 · <a href="https://w3f7.cn/ezqr/">项目官网</a></sub>
 
 </div>
 
