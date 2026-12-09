@@ -147,7 +147,7 @@ npx install-electron --no
 - 生成保留首尾空白和换行。文本导入仍限制 5 MiB 文件、5 万字符，防止意外导入过大文档。
 - 启动不再自动检测草料生成接口；手动接口检测和 GitHub 静默更新检查仍会联网。
 - 应用内更新检查只提示新版本并打开 GitHub Release，不自动下载或安装。
-- [项目官网](https://w3f7-ezqr-tool.netlify.app/) 提供产品介绍、使用说明与下载入口；源码、问题反馈及安装器附件由 GitHub 托管。
+- [项目官网](https://w3f7.cn/ezqr/) 提供产品介绍、使用说明与下载入口；源码、问题反馈及安装器附件由 GitHub 托管。
 - 本版沿用 Electron 44.9.1。依赖审计及已知告警范围见 [v7.4.0 交付与验收报告](docs/releases/v7.4.0-validation.md)。
 
 ## 使用说明与常见问题
