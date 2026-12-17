@@ -2,8 +2,9 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { readFile, stat } from 'node:fs/promises'
 import { unzipSync } from 'fflate'
+import type { TextImportResult } from '../../shared/types'
 import { XMLParser } from 'fast-xml-parser'
-import { MAX_TEXT_FILE_BYTES } from '../../shared/constants'
+import { MAX_TEXT_FILE_BYTES, UI_TEXT_LIMIT } from '../../shared/constants'
 
 const PLAIN_TEXT_SUFFIXES = new Set([
   '.txt',
@@ -38,6 +39,7 @@ const SUPPORTED_SUFFIXES = new Set([
 const ENCODINGS = ['utf-8', 'gb18030', 'big5', 'windows-1252'] as const
 
 export interface TextExtractionResult {
+  excessLength?: number
   ok: boolean
   text: string
   message: string
@@ -79,83 +81,102 @@ function stripRtf(bytes: Uint8Array): string {
     String.fromCharCode(Number(value) % 65536)
   )
   text = text.replace(/\{\\\*.*?\}/gs, '')
-  text = text.replace(/\\par[d]?\b/g, '\n')
-  text = text.replace(/\\line\b/g, '\n')
-  text = text.replace(/\\tab\b/g, '\t')
+  text = text.replace(/\\(?:par|line)\b ?/g, '\n')
+  text = text.replace(/\\tab\b ?/g, '\t')
   text = text.replace(/\\[a-zA-Z]+-?\d* ?/g, '')
   text = text.replace(/\\\{/g, '{').replace(/\\\}/g, '}').replace(/\\\\/g, '\\')
   text = text.replace(/[{}]/g, '')
-  return text.replace(/\n[ \t]+/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
+  return text.trim()
 }
 
-function parser(): XMLParser {
-  return new XMLParser({
-    ignoreAttributes: true,
+class DocumentTooLong extends Error {
+  constructor(readonly length: number) {
+    super('文档正文超过 ' + UI_TEXT_LIMIT + ' 字符，请精简后重试')
+  }
+}
+
+const MAX_DOCUMENT_XML_BYTES = 16 * 1024 * 1024
+const MAX_DOCUMENT_ENTRIES = 10_000
+
+function readDocumentXml(bytes: Uint8Array, name: string): string {
+  let entries = 0
+  let expectedSize: number | undefined
+  // Skip attachments before inflation. fflate allocates the declared originalSize.
+  const files = unzipSync(bytes, {
+    filter(file) {
+      if (++entries > MAX_DOCUMENT_ENTRIES) throw new Error('文档中的文件数量过多')
+      if (file.name !== name) return false
+      if (expectedSize !== undefined) throw new Error('文档包含重复正文')
+      if (!Number.isSafeInteger(file.originalSize) || file.originalSize < 0 ||
+        file.originalSize > MAX_DOCUMENT_XML_BYTES || file.size > MAX_TEXT_FILE_BYTES) {
+        throw new Error('文档正文过大，请精简后重试')
+      }
+      expectedSize = file.originalSize
+      return true
+    }
+  })
+  const body = files[name]
+  if (!body) throw new Error('文档缺少 ' + name)
+  if (body.length !== expectedSize) throw new Error('文档正文长度不正确')
+  const xml = new TextDecoder('utf-8', { fatal: true }).decode(body)
+  if (/<!DOCTYPE\b/i.test(xml)) throw new Error('不支持带自定义实体的文档')
+  return xml
+}
+
+function extractOfficeText(bytes: Uint8Array, odt: boolean): string {
+  const xml = readDocumentXml(bytes, odt ? 'content.xml' : 'word/document.xml')
+  const parser = new XMLParser({
+    preserveOrder: true,
+    ignoreAttributes: !odt,
     removeNSPrefix: true,
     trimValues: false,
     parseTagValue: false
   })
-}
+  const nodes: unknown = parser.parse(xml)
+  const output: string[] = []
+  let length = 0
+  let paragraphs = 0
+  function append(text: string): void {
+    length += text.length
+    if (length > UI_TEXT_LIMIT) throw new DocumentTooLong(length)
+    output.push(text)
+  }
 
-function appendValue(value: unknown, output: string[]): void {
-  if (value == null) return
-  if (typeof value === 'string' || typeof value === 'number') {
-    output.push(String(value))
-    return
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) appendValue(item, output)
-    return
-  }
-  if (typeof value === 'object') {
-    for (const child of Object.values(value as Record<string, unknown>)) {
-      appendValue(child, output)
-    }
-  }
-}
-
-function appendParagraphs(node: unknown, output: string[]): void {
-  if (node == null) return
-  if (Array.isArray(node)) {
-    for (const item of node) appendParagraphs(item, output)
-    return
-  }
-  if (typeof node !== 'object') return
-  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
-    if (key === 'p') {
-      const paragraphs = Array.isArray(value) ? value : [value]
-      for (const paragraph of paragraphs) {
-        const values: string[] = []
-        appendValue(paragraph, values)
-        output.push(values.join(''))
+  // Ordered nodes keep mixed runs, hyperlinks, explicit whitespace and empty paragraphs intact.
+  function visit(children: unknown, inParagraph = false, inText = false): void {
+    if (!Array.isArray(children)) return
+    for (const node of children as Record<string, unknown>[]) {
+      for (const [tag, value] of Object.entries(node)) {
+        if (tag === ':@' || tag === 'del' || tag === 'pPr' || tag === 'rPr') continue
+        if (tag === 'p' || (odt && tag === 'h')) {
+          if (paragraphs++) append('\n')
+          visit(value, true)
+        } else if (tag === '#text') {
+          if (inParagraph && (odt || inText) && typeof value === 'string') append(value)
+        } else if (inParagraph && tag === 'tab') {
+          append('\t')
+        } else if (inParagraph && (tag === 'br' || tag === 'cr' || tag === 'line-break')) {
+          append('\n')
+        } else if (inParagraph && odt && tag === 's') {
+          const attributes = node[':@'] as Record<string, string> | undefined
+          const count = Number(attributes?.['@_c'] ?? 1)
+          if (!Number.isSafeInteger(count) || count < 1) {
+            throw new Error('文档空格数量无效或超出上限')
+          }
+          if (count > UI_TEXT_LIMIT - length) throw new DocumentTooLong(length + count)
+          append(' '.repeat(count))
+        } else {
+          visit(value, inParagraph, tag === 't')
+        }
       }
-    } else if (key !== '#text') {
-      appendParagraphs(value, output)
     }
   }
+
+  visit(nodes)
+  return output.join('')
 }
 
-function extractDocx(bytes: Uint8Array): string {
-  const files = unzipSync(bytes)
-  const document = files['word/document.xml']
-  if (!document) throw new Error('文档缺少 word/document.xml')
-  const parsed = parser().parse(new TextDecoder('utf-8').decode(document)) as unknown
-  const paragraphs: string[] = []
-  appendParagraphs(parsed, paragraphs)
-  return paragraphs.join('\n')
-}
-
-function extractOdt(bytes: Uint8Array): string {
-  const files = unzipSync(bytes)
-  const content = files['content.xml']
-  if (!content) throw new Error('文档缺少 content.xml')
-  const parsed = parser().parse(new TextDecoder('utf-8').decode(content)) as unknown
-  const paragraphs: string[] = []
-  appendParagraphs(parsed, paragraphs)
-  return paragraphs.join('\n')
-}
-
-async function runPowerShell(command: string, timeout = 60_000): Promise<string> {
+async function runPowerShell(command: string, filePath: string, timeout = 60_000): Promise<string> {
   const encoded = Buffer.from(command, 'utf16le').toString('base64')
   return new Promise((resolve, reject) => {
     const child = spawn(
@@ -163,7 +184,7 @@ async function runPowerShell(command: string, timeout = 60_000): Promise<string>
       ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
       {
         windowsHide: true,
-        env: { ...process.env }
+        env: { ...process.env, QRTOOL_DOC_PATH: filePath }
       }
     )
     const chunks: Buffer[] = []
@@ -196,6 +217,8 @@ async function extractDoc(filePath: string): Promise<string> {
     '$word=New-Object -ComObject Word.Application',
     '$word.Visible=$false',
     'try {',
+    '  $word.AutomationSecurity=3',
+    '  $word.DisplayAlerts=0',
     '  $doc=$word.Documents.Open($env:QRTOOL_DOC_PATH,$false,$true)',
     '  $text=$doc.Content.Text',
     '  $doc.Close($false)',
@@ -204,14 +227,7 @@ async function extractDoc(filePath: string): Promise<string> {
     '  $word.Quit()',
     '}'
   ].join(';')
-  const previous = process.env.QRTOOL_DOC_PATH
-  process.env.QRTOOL_DOC_PATH = filePath
-  try {
-    return await runPowerShell(script)
-  } finally {
-    if (previous === undefined) delete process.env.QRTOOL_DOC_PATH
-    else process.env.QRTOOL_DOC_PATH = previous
-  }
+  return runPowerShell(script, filePath)
 }
 
 export async function extractText(filePath: string): Promise<TextExtractionResult> {
@@ -243,10 +259,10 @@ export async function extractText(filePath: string): Promise<TextExtractionResul
     if (suffix === '.doc') {
       text = await extractDoc(target)
     } else {
-      const bytes = new Uint8Array(await readFile(target))
+      const bytes = await readFile(target)
+      if (bytes.byteLength > MAX_TEXT_FILE_BYTES) throw new Error('文件过大，请精简到 5 MB 以内')
       if (suffix === '.rtf') text = stripRtf(bytes)
-      else if (suffix === '.docx' || suffix === '.docm') text = extractDocx(bytes)
-      else if (suffix === '.odt') text = extractOdt(bytes)
+      else if (OFFICE_SUFFIXES.has(suffix)) text = extractOfficeText(bytes, suffix === '.odt')
       else text = decodeText(bytes)
     }
     text = normalizeText(text)
@@ -255,6 +271,9 @@ export async function extractText(filePath: string): Promise<TextExtractionResul
     }
     return { ok: true, text, message: '', name }
   } catch (error) {
+    if (error instanceof DocumentTooLong) {
+      return { ok: false, text: '', message: error.message, name, excessLength: error.length }
+    }
     const hint =
       suffix === '.doc'
         ? '未能读取 .doc（需要本机安装 Word），建议另存为 .docx 或 .txt 后重试'
@@ -263,3 +282,35 @@ export async function extractText(filePath: string): Promise<TextExtractionResul
   }
 }
 
+export async function importTextFile(filePath: string): Promise<TextImportResult> {
+  const extracted = await extractText(filePath)
+  if (!extracted.ok) {
+    return {
+      ok: false,
+      tooLong: extracted.excessLength !== undefined,
+      chars: extracted.excessLength ?? 0,
+      name: extracted.name,
+      text: '',
+      message: extracted.message
+    }
+  }
+  const chars = extracted.text.length
+  if (chars > UI_TEXT_LIMIT) {
+    return {
+      ok: false,
+      tooLong: true,
+      chars,
+      name: extracted.name,
+      text: '',
+      message: `内容过长（${chars} 字符，超过界面 ${UI_TEXT_LIMIT} 字符上限），请精简后重试`
+    }
+  }
+  return {
+    ok: true,
+    tooLong: false,
+    chars,
+    name: extracted.name,
+    text: extracted.text,
+    message: ''
+  }
+}

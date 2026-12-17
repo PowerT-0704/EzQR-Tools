@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import QRCode from 'qrcode'
 import { CaoliaoApi } from '../src/main/services/caoliao-api'
 
 const temporaryDirectories: string[] = []
@@ -57,8 +58,8 @@ describe('CaoliaoApi', () => {
   })
 
   it('generates a PNG and sends QR settings', async () => {
-    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2])
-    const fetchMock = vi.fn().mockResolvedValue(new Response(png, { status: 200 }))
+    const png = await QRCode.toBuffer('hello', { width: 1024 })
+    const fetchMock = vi.fn().mockResolvedValue(new Response(new Uint8Array(png), { status: 200 }))
     vi.stubGlobal('fetch', fetchMock)
     const api = new CaoliaoApi(config)
     const result = await api.generateQr('hello', {
@@ -82,14 +83,59 @@ describe('CaoliaoApi', () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
-  it('preserves leading and trailing whitespace and uses the v7.3 client identity', async () => {
-    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
-    const fetchMock = vi.fn().mockResolvedValue(new Response(png))
+  it('preserves leading and trailing whitespace and uses the v7.5 client identity', async () => {
+    const png = await QRCode.toBuffer('  original\n ', { width: 1024 })
+    const fetchMock = vi.fn().mockResolvedValue(new Response(new Uint8Array(png)))
     vi.stubGlobal('fetch', fetchMock)
     await new CaoliaoApi(config).generateQr('  original\n ', { size: 1024, errorCorrection: 'M', border: 2 })
     const url = new URL(String(fetchMock.mock.calls[0]?.[0]))
     expect(url.searchParams.get('data')).toBe('  original\n ')
-    expect(fetchMock.mock.calls[0]?.[1]?.headers['User-Agent']).toBe('EzQR-Tools/7.4.0')
+    expect(fetchMock.mock.calls[0]?.[1]?.headers['User-Agent']).toBe('EzQR-Tools/7.5.0')
+  })
+
+  it('waits for background validation and propagates a rejected PNG', async () => {
+    const png = await QRCode.toBuffer('ok')
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(new Uint8Array(png))))
+    const verify = vi.fn().mockRejectedValue(new Error('validation failed'))
+    const api = new CaoliaoApi(config, verify)
+    await expect(api.generateQr('ok', { size: 128, border: 1, errorCorrection: 'M' })).rejects.toThrow('validation failed')
+    expect(verify).toHaveBeenCalledWith(png)
+  })
+
+  it('rejects fake, truncated and damaged PNG responses before saving', async () => {
+    const png = await QRCode.toBuffer('ok')
+    const damaged = Buffer.from(png)
+    damaged[damaged.length - 13] = damaged[damaged.length - 13]! ^ 1
+    for (const binary of [png.subarray(0, 8), png.subarray(0, -12), damaged]) {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(new Uint8Array(binary))))
+      await expect(new CaoliaoApi(config).generateQr('ok', { size: 128, border: 1, errorCorrection: 'M' }))
+        .rejects.toMatchObject({ code: 'INVALID_IMAGE' })
+    }
+  })
+
+  it('limits streamed response bytes without trusting Content-Length', async () => {
+    const oversized = new Uint8Array(5 * 1024 * 1024)
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(oversized, { headers: { 'Content-Length': '1' } })))
+    await expect(new CaoliaoApi(config).decodeBytes(new Uint8Array([1]), 'sample.png'))
+      .rejects.toMatchObject({ code: 'API_RESPONSE_TOO_LARGE' })
+  })
+
+  it('keeps the timeout active until a delayed response body settles', async () => {
+    const png = await QRCode.toBuffer('slow')
+    vi.stubGlobal('fetch', vi.fn(async (_: string, { signal }: RequestInit) => new Response(new ReadableStream({
+      start(controller) {
+        const timer = setTimeout(() => {
+          controller.enqueue(new Uint8Array(png))
+          controller.close()
+        }, 80)
+        signal?.addEventListener('abort', () => {
+          clearTimeout(timer)
+          controller.error(signal.reason)
+        }, { once: true })
+      }
+    }))))
+    await expect(new CaoliaoApi(config).generateQr('slow', { size: 128, border: 1, errorCorrection: 'M' }, 5))
+      .rejects.toMatchObject({ code: 'NETWORK_TIMEOUT' })
   })
 
   it('decodes supplied bytes without requiring a file path', async () => {

@@ -1,15 +1,15 @@
 import { useEffect, useState } from 'react'
 import type { PaletteName } from '../../../shared/types'
 import { PALETTE_DEFINITIONS } from './appearance'
+import { watchBackdropSize } from './watchBackdropSize'
 
-function createBackdrop(palette: PaletteName): HTMLCanvasElement {
+function drawBackdrop(canvas: HTMLCanvasElement, palette: PaletteName): void {
   const width = Math.max(720, window.innerWidth)
   const height = Math.max(520, window.innerHeight)
-  const canvas = document.createElement('canvas')
   canvas.width = width
   canvas.height = height
   const context = canvas.getContext('2d')
-  if (!context) return canvas
+  if (!context) return
 
   const { swatches } = PALETTE_DEFINITIONS[palette]
   const base = context.createLinearGradient(0, 0, width, height)
@@ -45,17 +45,21 @@ function createBackdrop(palette: PaletteName): HTMLCanvasElement {
   glowB.addColorStop(1, 'rgb(255 255 255 / 0%)')
   context.fillStyle = glowB
   context.fillRect(0, 0, width, height)
-  return canvas
 }
 
-export function usePaletteBackdrop(palette: PaletteName): HTMLCanvasElement | null {
+export function usePaletteBackdrop(palette: PaletteName | null): HTMLCanvasElement | null {
   const [canvas, setCanvas] = useState<HTMLCanvasElement | null>(null)
 
   useEffect(() => {
-    const update = (): void => setCanvas(createBackdrop(palette))
+    if (!palette) {
+      setCanvas(null)
+      return
+    }
+    const backdrop = document.createElement('canvas')
+    const update = (): void => drawBackdrop(backdrop, palette)
     update()
-    window.addEventListener('resize', update)
-    return () => window.removeEventListener('resize', update)
+    setCanvas(backdrop)
+    return watchBackdropSize(update)
   }, [palette])
 
   return canvas

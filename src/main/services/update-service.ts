@@ -71,10 +71,8 @@ export function isAllowedReleaseUrl(value: unknown): value is string {
 }
 
 function isTimeoutError(error: unknown): boolean {
-  return (
-    (error instanceof DOMException && error.name === 'AbortError') ||
-    (error instanceof Error && error.name === 'AbortError')
-  )
+  return (error instanceof DOMException || error instanceof Error) &&
+    (error.name === 'TimeoutError' || error.name === 'AbortError')
 }
 
 export async function checkForLatestRelease({
@@ -106,7 +104,8 @@ export async function checkForLatestRelease({
     let payload: GitHubReleasePayload
     try {
       payload = (await response.json()) as GitHubReleasePayload
-    } catch {
+    } catch (error) {
+      if (isTimeoutError(error)) throw error
       return errorInfo(currentVersion, 'GitHub 返回的版本信息无法解析')
     }
 

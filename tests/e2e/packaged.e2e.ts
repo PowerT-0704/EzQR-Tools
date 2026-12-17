@@ -30,6 +30,7 @@ test('the packaged Windows app decodes, rebuilds, saves and generates offline', 
       args: [],
       env: {
         ...process.env,
+        ELECTRON_RENDERER_URL: 'http://127.0.0.1:1/ignored-in-release',
         QRTOOL_DATA_ROOT: dataRoot,
         QRTOOL_USER_DATA_DIR: path.join(dataRoot, 'electron-userdata')
       }
@@ -37,7 +38,7 @@ test('the packaged Windows app decodes, rebuilds, saves and generates offline', 
     await electronApp.evaluate(({ app, dialog }, paths) => {
       if (!app.isPackaged) throw new Error('当前启动的不是打包产物')
       if (process.versions.electron !== '44.9.1') throw new Error(`Electron 安全修复版本不正确：${process.versions.electron}`)
-      if (app.getVersion() !== '7.4.0') throw new Error(`打包版本不正确：${app.getVersion()}`)
+      if (app.getVersion() !== '7.5.0') throw new Error(`打包版本不正确：${app.getVersion()}`)
       const state = globalThis as typeof globalThis & { qrPackagedNetworkAttempts?: string[] }
       state.qrPackagedNetworkAttempts = []
       globalThis.fetch = (async (input) => {
@@ -52,6 +53,23 @@ test('the packaged Windows app decodes, rebuilds, saves and generates offline', 
     const errors: string[] = []
     page.on('pageerror', (error) => errors.push(error.message))
     await page.waitForSelector('.app-shell')
+    expect(new URL(page.url()).protocol).toBe('file:')
+    if (process.env.QRTOOL_MINI_CODE_PNG) {
+      const sample = path.join(dataRoot, 'mini-source.png')
+      await writeFile(sample, await readFile(process.env.QRTOOL_MINI_CODE_PNG))
+      const result = await page.evaluate(async (filePath) => {
+        const source = await window.qrTool.prepareDroppedImage(filePath)
+        const png = await fetch(source.previewUrl)
+        const decoded = await window.qrTool.decode({
+          operationId: 'packaged-mini', path: source.path,
+          normalizedPng: new Uint8Array(await png.arrayBuffer())
+        })
+        const target = decoded.targets[0]
+        if (target?.kind !== 'mini' || target.payload?.status !== 'verified') return null
+        return [target.payload.type, target.payload.text.length, target.payload.mask, target.payload.corrected]
+      }, sample)
+      expect(result).toEqual(['opaque', 33, 19, 0])
+    }
     const sourceContent = '  易码本地解析 🧪\nhttps://example.com/offline\n  '
     await page.evaluate(() => window.qrTool.updateSettings({ qr: { engine: 'caoliao', size: 128, errorCorrection: 'H', border: 16 } }))
     await page.getByRole('tab', { name: '二维码解析', exact: true }).click()

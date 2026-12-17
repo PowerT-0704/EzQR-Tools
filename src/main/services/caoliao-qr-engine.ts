@@ -1,5 +1,5 @@
 import type { ApiConfig, QrExportFormat, QrOptions } from '../../shared/types'
-import { CaoliaoApi } from './caoliao-api'
+import { CaoliaoApi, type PngValidator } from './caoliao-api'
 import type { EngineHealth, ImageBytes, QrCodeEngine } from './qr-code-engine'
 import { validateExportFormat, validateQrOptions } from './qr-code-engine'
 
@@ -8,8 +8,8 @@ export class CaoliaoQrEngine implements QrCodeEngine {
   readonly supportsDecode = true
   private readonly api: CaoliaoApi
 
-  constructor(config: ApiConfig) {
-    this.api = new CaoliaoApi(config)
+  constructor(config: ApiConfig, validatePng?: PngValidator) {
+    this.api = new CaoliaoApi(config, validatePng)
   }
 
   async encode(content: string, options: QrOptions, format: QrExportFormat = 'png'): Promise<Buffer> {

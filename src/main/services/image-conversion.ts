@@ -1,30 +1,17 @@
-import { nativeImage } from 'electron'
+import { decodePixels, encodePixels } from './pixel-png'
 import type { ConversionMode, ConversionResult } from '../../shared/types'
 import { AppError } from './errors'
-import { validateNormalizedPng } from './image-input'
 import { renderBlackSvg } from './qr-svg'
 
 export function convertPng(
   bytes: Buffer,
   mode: ConversionMode
 ): { bytes: Buffer; format: ConversionResult['format'] } {
-  validateNormalizedPng(bytes)
-  const width = bytes.readUInt32BE(16)
-  const height = bytes.readUInt32BE(20)
-  const image = nativeImage.createFromBuffer(bytes)
-  const size = image.getSize()
-  if (image.isEmpty() || size.width !== width || size.height !== height) {
-    throw new AppError('INVALID_IMAGE', 'PNG 无法读取，文件可能已损坏，请重新选择')
-  }
-  const pixels = image.toBitmap()
-  if (pixels.length !== width * height * 4) {
-    throw new AppError('INVALID_IMAGE', '无法读取 PNG 的像素数据')
-  }
+  const { width, height, data: pixels } = decodePixels(bytes)
   const transparentSource = mode === 'trace-transparent'
   let hasBlack = false
   let hasBackground = false
   for (let offset = 0; offset < pixels.length; offset += 4) {
-    // Windows nativeImage stores BGRA. Channel order does not affect black or white.
     const alpha = pixels[offset + 3]
     const black = alpha === 255 && pixels[offset] === 0 && pixels[offset + 1] === 0 && pixels[offset + 2] === 0
     const background = transparentSource
@@ -38,7 +25,7 @@ export function convertPng(
     if (black) hasBlack = true
     if (background) {
       hasBackground = true
-      pixels.writeUInt32LE(0, offset)
+      pixels[offset] = pixels[offset + 1] = pixels[offset + 2] = pixels[offset + 3] = 0
     }
   }
   if (!hasBlack || !hasBackground) {
@@ -52,7 +39,7 @@ export function convertPng(
       format: 'svg'
     }
   }
-  const png = nativeImage.createFromBitmap(pixels, { width, height }).toPNG()
+  const png = encodePixels({ width, height, data: pixels })
   if (!png.length) throw new AppError('LOCAL_ENCODE_FAILED', '透明 PNG 生成失败，请重试')
   return { bytes: png, format: 'transparent-png' }
 }

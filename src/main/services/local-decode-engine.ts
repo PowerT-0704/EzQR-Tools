@@ -4,6 +4,7 @@ import { createRequire } from 'node:module'
 import { prepareZXingModule, purgeZXingModule, readBarcodes, ZXING_WASM_SHA256 } from 'zxing-wasm/reader'
 import { AppError } from './errors'
 import { validateNormalizedPng } from './image-input'
+import type { PixelImage } from './pixel-png'
 import type { ImageBytes } from './qr-code-engine'
 
 const decoderRequire = createRequire(import.meta.url)
@@ -34,10 +35,29 @@ function loadReader(): Promise<void> {
 
 export class LocalDecodeEngine {
   async decode(image: ImageBytes): Promise<string[]> {
+    return (await this.locate(image)).map((item) => item.text)
+  }
+
+  async locate(image: ImageBytes, pixels?: PixelImage): Promise<{ x: number; y: number; text: string }[]> {
     validateNormalizedPng(image.bytes)
+    // The mini-code pass already decoded the normalized PNG. Reuse that exact
+    // RGBA view in the worker, including any offset into a pooled Node buffer.
+    if (pixels) {
+      const header = new DataView(image.bytes.buffer, image.bytes.byteOffset, image.bytes.byteLength)
+      if (pixels.width !== header.getUint32(16) || pixels.height !== header.getUint32(20) ||
+          pixels.data.byteLength !== pixels.width * pixels.height * 4) {
+        throw new AppError('INVALID_IMAGE', '图片尺寸和像素数据不一致，请重新选择')
+      }
+    }
     await loadReader()
     try {
-      const results = await readBarcodes(image.bytes, {
+      const input = pixels && pixels.data.buffer instanceof ArrayBuffer ? {
+        width: pixels.width,
+        height: pixels.height,
+        colorSpace: 'srgb' as const,
+        data: new Uint8ClampedArray(pixels.data.buffer, pixels.data.byteOffset, pixels.data.byteLength)
+      } : image.bytes
+      const results = await readBarcodes(input, {
         formats: ['QRCode'],
         tryHarder: true,
         tryRotate: true,
@@ -50,7 +70,7 @@ export class LocalDecodeEngine {
         Math.min(...Object.values(result.position).map((point) => point.x))
       return results.filter((result) => result.isValid)
         .sort((a, b) => top(a) - top(b) || left(a) - left(b))
-        .map((result) => result.text)
+        .map((result) => ({ x: left(result), y: top(result), text: result.text }))
     } catch {
       throw new AppError('LOCAL_DECODE_FAILED', '本地解析失败：图片可能已损坏，请重新选择或转换图片后重试。图片未上传。')
     }

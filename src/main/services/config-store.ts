@@ -1,4 +1,4 @@
-import { copyFile, readFile, rename, rm, stat } from 'node:fs/promises'
+import { constants, copyFile, mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import {
@@ -21,10 +21,28 @@ import {
   ensureDirectory,
   pathIsWritable,
   readTextIfExists,
+  writeBufferAtomic,
   writeTextAtomic
 } from './atomic-file'
+import { MINI_LINK_FILE, parseMiniLinks, readMiniLinks } from './mini-links'
 
 const DATA_DIR_POINTER = 'data_dir.txt'
+
+async function snapshot(file: string): Promise<Buffer | null> {
+  if (path.basename(file) === MINI_LINK_FILE) return readMiniLinks(file)
+  try {
+    return await readFile(file)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+}
+
+function parseConfig(raw: string): Record<string, unknown> {
+  const value: unknown = JSON.parse(raw.replace(/^\uFEFF/, ''))
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('配置文件格式无效')
+  return value as Record<string, unknown>
+}
 
 const PALETTES: PaletteName[] = ['mistBlue', 'sakuraPink', 'mintGreen']
 const CORRECTIONS = ['L', 'M', 'Q', 'H'] as const
@@ -75,6 +93,8 @@ export function createDefaultConfig(): AppConfig {
     },
     historyLimit: DEFAULT_HISTORY_LIMIT,
     appearance: {
+      style: 'liquid',
+      tone: 'system',
       palette: 'mistBlue',
       backgroundImage: '',
       material: defaultMaterial()
@@ -172,6 +192,8 @@ export function sanitizeConfig(raw: unknown): AppConfig {
     },
     historyLimit: clamp(source.historyLimit, 1, 500, defaults.historyLimit),
     appearance: {
+      style: appearance.style === 'glass' ? 'glass' : 'liquid',
+      tone: appearance.tone === 'light' || appearance.tone === 'dark' ? appearance.tone : 'system',
       palette,
       backgroundImage:
         typeof appearance.backgroundImage === 'string' ? appearance.backgroundImage : '',
@@ -193,6 +215,7 @@ export class ConfigStore {
   configDir = ''
   configPath = ''
   private config: AppConfig
+  private pending: Promise<void> = Promise.resolve()
 
   private constructor(options: ConfigStoreOptions, dataRoot: string) {
     this.programDir = options.programDir
@@ -249,25 +272,23 @@ export class ConfigStore {
       await this.save()
       return
     }
+    let parsed: Record<string, unknown>
     try {
-      const parsed = JSON.parse(raw) as Record<string, unknown>
-      this.config = sanitizeConfig(parsed)
-      const legacyAppearance =
-        parsed.appearance && typeof parsed.appearance === 'object'
-          ? (parsed.appearance as Record<string, unknown>)
-          : {}
-      if (
-        parsed.schemaVersion !== 2 ||
-        'theme' in legacyAppearance ||
-        'mood' in legacyAppearance
-      ) {
-        await this.save()
-      }
+      parsed = parseConfig(raw)
     } catch {
-      const backup = `${this.configPath}.corrupt-${Date.now()}`
-      await rename(this.configPath, backup).catch(() => undefined)
-      this.warnings.push(`配置文件损坏，已备份为 ${backup} 并恢复默认配置。`)
+      const backup = await this.backupCorruptCopy()
       this.config = createDefaultConfig()
+      await this.save()
+      this.warnings.push(`配置文件损坏，已备份为 ${backup} 并恢复默认配置。`)
+      return
+    }
+    this.config = sanitizeConfig(parsed)
+    const legacyAppearance =
+      parsed.appearance && typeof parsed.appearance === 'object'
+        ? (parsed.appearance as Record<string, unknown>)
+        : {}
+    // A failed write during a schema upgrade must not mark a valid file as corrupt.
+    if (parsed.schemaVersion !== 2 || 'theme' in legacyAppearance || 'mood' in legacyAppearance) {
       await this.save()
     }
   }
@@ -281,11 +302,16 @@ export class ConfigStore {
   }
 
   async update(mutator: (config: AppConfig) => void): Promise<AppConfig> {
-    const next = this.get()
-    mutator(next)
-    this.config = sanitizeConfig(next)
-    await this.save()
-    return this.get()
+    const write = this.pending.then(async () => {
+      const next = this.get()
+      mutator(next)
+      const clean = sanitizeConfig(next)
+      await writeTextAtomic(this.configPath, `${JSON.stringify(clean, null, 2)}\n`)
+      this.config = clean
+      return this.get()
+    })
+    this.pending = write.then(() => undefined, () => undefined)
+    return write
   }
 
   async setDataRoot(newRoot: string): Promise<string> {
@@ -295,36 +321,82 @@ export class ConfigStore {
     const target = path.resolve(newRoot)
     await ensureDirectory(target)
     if (!(await pathIsWritable(target))) throw new Error('目标目录不可写。')
-    if (target === path.resolve(this.programDir)) {
-      const message = await this.resetDataRoot()
-      return message
-    }
-    const targetConfigDir = path.join(target, 'config')
-    await ensureDirectory(targetConfigDir)
-    for (const name of ['config.json', 'history.json']) {
-      const source = path.join(this.configDir, name)
-      const exists = await stat(source).then(() => true).catch(() => false)
-      if (exists) await copyFile(source, path.join(targetConfigDir, name))
-    }
-    await writeTextAtomic(path.join(this.programDir, DATA_DIR_POINTER), target)
-    return `数据目录已设置为：\n${target}\n\n重启程序后生效。`
+    if (!path.relative(this.programDir, target)) return this.resetDataRoot()
+    const backup = await this.migrateData(target, false)
+    return `数据目录已设置为：\n${target}${backup}\n\n重启程序后生效。`
   }
 
   async resetDataRoot(): Promise<string> {
     if (this.dataRootOverride) {
       throw new Error('当前通过测试环境变量指定了数据目录，无法在界面中修改。')
     }
-    const defaultConfigDir = path.join(this.programDir, 'config')
-    await ensureDirectory(defaultConfigDir)
-    if (path.resolve(this.dataRoot) !== path.resolve(this.programDir)) {
-      for (const name of ['config.json', 'history.json']) {
-        const source = path.join(this.configDir, name)
-        const exists = await stat(source).then(() => true).catch(() => false)
-        if (exists) await copyFile(source, path.join(defaultConfigDir, name))
+    const backup = await this.migrateData(this.programDir, true)
+    return '已恢复为程序目录，配置、历史记录和小程序码关联已迁回，重启后生效。' + backup
+  }
+
+  private async migrateData(target: string, reset: boolean): Promise<string> {
+    await this.pending
+    const directory = path.join(target, 'config')
+    await ensureDirectory(directory)
+    const changes: { file: string; before: Buffer | null; after: Buffer }[] = []
+    if (path.relative(this.configDir, directory)) {
+      for (const name of ['config.json', 'history.json', MINI_LINK_FILE]) {
+        const file = path.join(directory, name)
+        const source = await snapshot(path.join(this.configDir, name))
+        const before = await snapshot(file)
+        if (!source && name === 'config.json') throw new Error('源配置文件不存在，已停止迁移。')
+        if (!source && !before) continue
+        // A new profile must not inherit the destination's history or verified links.
+        const after = source ?? Buffer.from(name === MINI_LINK_FILE ? '{}\n' : '[]\n')
+        try {
+          if (name === 'config.json') parseConfig(after.toString('utf8'))
+          else if (name === MINI_LINK_FILE) parseMiniLinks(after)
+          else if (!Array.isArray(JSON.parse(after.toString('utf8').replace(/^\uFEFF/, '')))) {
+            throw new Error('历史记录格式无效')
+          }
+        } catch {
+          throw new Error(`源文件 ${name} 已损坏，已停止迁移。请先修复原文件。`)
+        }
+        if (!before?.equals(after)) changes.push({ file, before, after })
       }
     }
-    await rm(path.join(this.programDir, DATA_DIR_POINTER), { force: true })
-    return '已恢复为程序目录，配置与历史记录已迁回，重启后生效。'
+
+    let backup = ''
+    const written: typeof changes = []
+    try {
+      // Finish every backup before changing any file. Keep the original bytes
+      // even when a destination file is damaged or uses a different encoding.
+      for (const { file, before } of changes) {
+        if (!before) continue
+        backup ||= await mkdtemp(path.join(directory, 'migration-backup-'))
+        await writeBufferAtomic(path.join(backup, path.basename(file)), before, false)
+      }
+      for (const change of changes) {
+        if (change.before && !(await snapshot(change.file))?.equals(change.before)) {
+          throw new Error('目标文件已更改，请重新迁移。')
+        }
+        await writeBufferAtomic(change.file, change.after, change.before !== null)
+        written.push(change)
+      }
+      const pointer = path.join(this.programDir, DATA_DIR_POINTER)
+      if (reset) await rm(pointer, { force: true })
+      else await writeTextAtomic(pointer, target)
+    } catch (error) {
+      const unrestored: string[] = []
+      for (const { file, before, after } of written.reverse()) {
+        try {
+          if (!(await snapshot(file))?.equals(after)) throw new Error('目标文件已更改')
+          if (before) await writeBufferAtomic(file, before)
+          else await rm(file)
+        } catch {
+          unrestored.push(file)
+        }
+      }
+      const detail = error instanceof Error ? error.message : String(error)
+      const warning = unrestored.length ? '\n请检查未回滚的文件：' + unrestored.join('、') : ''
+      throw new Error('迁移失败，原数据目录未切换。' + detail + warning + (backup ? '\n备份目录：' + backup : ''))
+    }
+    return backup ? '\n\n目标目录中的旧文件已备份至：\n' + backup : ''
   }
 
   settingsView(backgroundImageUrl: string): AppSettingsView {
@@ -349,7 +421,7 @@ export class ConfigStore {
 
   async backupCorruptCopy(): Promise<string> {
     const backup = path.join(this.configDir, `config-backup-${randomUUID()}.json`)
-    await copyFile(this.configPath, backup)
+    await copyFile(this.configPath, backup, constants.COPYFILE_EXCL)
     return backup
   }
 }

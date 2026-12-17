@@ -24,8 +24,8 @@ export const PALETTE_DEFINITIONS: Record<PaletteName, PaletteDefinition> = {
       blend: 0,
       spring: SPRING
     },
-    accent: '#4b73e8',
-    accentEnd: '#7c66d9',
+    accent: '#365ecc',
+    accentEnd: '#684dc5',
     accentSoft: 'rgb(75 115 232 / 13%)',
     swatches: ['#f8fbff', '#dceaff', '#cadfff']
   },
@@ -37,8 +37,8 @@ export const PALETTE_DEFINITIONS: Record<PaletteName, PaletteDefinition> = {
       blend: 0,
       spring: SPRING
     },
-    accent: '#df6e9f',
-    accentEnd: '#9b72da',
+    accent: '#ad386c',
+    accentEnd: '#7840b3',
     accentSoft: 'rgb(223 110 159 / 13%)',
     swatches: ['#fff9fc', '#ffe6ef', '#eadfff']
   },
@@ -50,8 +50,8 @@ export const PALETTE_DEFINITIONS: Record<PaletteName, PaletteDefinition> = {
       blend: 0,
       spring: SPRING
     },
-    accent: '#269f88',
-    accentEnd: '#4f83da',
+    accent: '#087465',
+    accentEnd: '#3564b9',
     accentSoft: 'rgb(38 159 136 / 13%)',
     swatches: ['#f7fffc', '#dcf5ec', '#d9eaff']
   }

@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { createDefaultConfig } from '../src/main/services/config-store'
-import { buildRebuildPath, saveQrFile } from '../src/main/services/qr-output'
+import { buildRebuildPath, saveQrFile, saveRebuildFile } from '../src/main/services/qr-output'
 
 const directories: string[] = []
 
@@ -50,6 +50,46 @@ describe('QR output paths', () => {
     const directory = await temporaryDirectory()
     const target = await saveQrFile(path.join(directory, 'QRCode'), Buffer.from([1, 2, 3]), 'png')
     expect(target.endsWith('.png')).toBe(true)
+  })
+
+  it('numbers white PNGs by default and only replaces an explicitly selected result', async () => {
+    const directory = await temporaryDirectory()
+    const config = createDefaultConfig()
+    const source = path.join(directory, 'sample.png')
+    const target = path.join(directory, 'sample_rebuild.png')
+    await writeFile(source, 'source')
+    await writeFile(target, 'existing')
+    expect(await buildRebuildPath(source, config)).toBe(path.join(directory, 'sample_rebuild_1.png'))
+    const numbered = await saveRebuildFile(source, config, Buffer.from('copy'), 'png')
+    expect(numbered).toBe(path.join(directory, 'sample_rebuild_1.png'))
+    expect(await readFile(target, 'utf8')).toBe('existing')
+    expect(await saveRebuildFile(source, config, Buffer.from('new'), 'png', true)).toBe(target)
+    expect(await readFile(target, 'utf8')).toBe('new')
+    expect(await readFile(source, 'utf8')).toBe('source')
+    await expect(saveQrFile(source, Buffer.from('new'), 'png', source, true))
+      .rejects.toMatchObject({ code: 'SAVE_FAILED' })
+  })
+
+  it.each(['png', 'transparent-png', 'svg'] as const)('reserves concurrent %s results without clobbering', async (format) => {
+    const directory = await temporaryDirectory()
+    const source = path.join(directory, 'sample.png')
+    const config = createDefaultConfig()
+    const contents = ['one', 'two', 'three', 'four']
+    const saved = await Promise.all(contents.map((value) =>
+      saveRebuildFile(source, config, Buffer.from(value), format)))
+    expect(new Set(saved).size).toBe(contents.length)
+    expect(await Promise.all(saved.map((file) => readFile(file, 'utf8')))).toEqual(contents)
+    expect(await readdir(directory)).toHaveLength(contents.length)
+  })
+
+  it('rejects unconfirmed overwrites after normalizing an omitted extension', async () => {
+    const directory = await temporaryDirectory()
+    const name = path.join(directory, 'result')
+    await writeFile(name + '.png', 'old')
+    await expect(saveQrFile(name, Buffer.from('copy'), 'png')).rejects.toThrow('文件已存在')
+    expect(await readFile(name + '.png', 'utf8')).toBe('old')
+    await saveQrFile(name, Buffer.from('copy'), 'png', undefined, true)
+    expect(await readFile(name + '.png', 'utf8')).toBe('copy')
   })
 
   it('numbers new format rebuilds and rejects mismatched extensions', async () => {

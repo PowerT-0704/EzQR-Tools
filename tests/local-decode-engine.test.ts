@@ -4,6 +4,7 @@ import QRCode from 'qrcode'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LocalDecodeEngine } from '../src/main/services/local-decode-engine'
 import { LocalQrEngine } from '../src/main/services/local-qr-engine'
+import { decodePixels } from '../src/main/services/pixel-png'
 
 const fixtureRoot = path.join(import.meta.dirname, 'fixtures')
 const content = '  易码本地解析 🧪\nhttps://example.com/offline\n  '
@@ -36,7 +37,7 @@ describe('LocalDecodeEngine with the packaged reader WASM', () => {
   it('matches the independent reference QR fixture', async () => {
     const bytes = await readFile(path.join(fixtureRoot, 'qr-sample.png'))
     expect(await new LocalDecodeEngine().decode({ bytes, name: 'reference.png' })).toEqual([
-      'wxp://f2f0lXAbpx9HDakSYhgZCO71HrkRlP7riDo7Qaf4ph0Bx2g'
+      'wxp://example.invalid/ezqr-test-only'
     ])
   })
 
@@ -56,6 +57,30 @@ describe('LocalDecodeEngine with the packaged reader WASM', () => {
   it('returns no results for a valid image without QR codes', async () => {
     const bytes = await readFile(path.join(fixtureRoot, 'decode', 'no-qr.png'))
     expect(await new LocalDecodeEngine().decode({ bytes, name: 'blank.png' })).toEqual([])
+  })
+
+  it('locates the same targets from RGBA views with nonzero byte offsets as from PNG bytes', async () => {
+    const engine = new LocalDecodeEngine()
+    for (const name of ['base', 'capacity', 'multiple', 'offset', 'transparent', 'inverted', 'low-resolution',
+      'rotate-90', 'rotate-180', 'rotate-270', 'no-qr']) {
+      const bytes = await readFile(path.join(fixtureRoot, 'decode', name + '.png'))
+      const pixels = decodePixels(bytes)
+      const padded = new Uint8Array(pixels.data.length + 72)
+      padded.set(pixels.data, 36)
+      const data = padded.subarray(36, padded.length - 36)
+      const expected = await engine.locate({ bytes, name })
+      await expect(engine.locate({ bytes, name }, { ...pixels, data })).resolves.toEqual(expected)
+      expect(Buffer.from(data).equals(Buffer.from(pixels.data))).toBe(true)
+    }
+  })
+
+  it('rejects mismatched RGBA dimensions and incomplete pixels before decoding', async () => {
+    const engine = new LocalDecodeEngine()
+    const bytes = await readFile(path.join(fixtureRoot, 'decode', 'base.png'))
+    const pixels = decodePixels(bytes)
+    for (const input of [{ ...pixels, width: pixels.width + 1 }, { ...pixels, data: pixels.data.subarray(4) }]) {
+      await expect(engine.locate({ bytes, name: 'base.png' }, input)).rejects.toMatchObject({ code: 'INVALID_IMAGE' })
+    }
   })
 
   it('rejects damaged data and then permits a retry with valid data', async () => {

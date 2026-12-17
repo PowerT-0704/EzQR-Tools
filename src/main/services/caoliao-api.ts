@@ -1,7 +1,12 @@
 import path from 'node:path'
 import { readFile } from 'node:fs/promises'
+import { MAX_QR_SOURCE_BYTES } from '../../shared/constants'
 import type { ApiConfig, ApiStatus, QrOptions } from '../../shared/types'
 import { AppError } from './errors'
+import { decodePixels } from './pixel-png'
+
+const MAX_DECODE_RESPONSE_BYTES = 4 * 1024 * 1024
+const PNG_END = Buffer.from('0000000049454e44ae426082', 'hex')
 
 interface DecodePayload {
   code?: number
@@ -11,32 +16,43 @@ interface DecodePayload {
   }
 }
 
-async function fetchWithTimeout(
-  input: string | URL,
-  init: RequestInit,
-  timeoutMilliseconds: number
-): Promise<Response> {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMilliseconds)
+async function readLimitedBody(response: Response, limit: number, signal: AbortSignal): Promise<Buffer> {
+  const reader = response.body?.getReader()
+  if (!reader) return Buffer.alloc(0)
+  const chunks: Uint8Array[] = []
+  let total = 0
+  const cancel = (): void => { void reader.cancel().catch(() => undefined) }
+  signal.addEventListener('abort', cancel, { once: true })
   try {
-    return await fetch(input, { ...init, signal: controller.signal })
-  } catch (error) {
-    if ((error as Error).name === 'AbortError') {
-      throw new AppError('NETWORK_TIMEOUT', '请求超时，请检查网络后重试')
+    signal.throwIfAborted()
+    if (Number(response.headers.get('content-length')) > limit) {
+      throw new AppError('API_RESPONSE_TOO_LARGE', '服务器返回的数据过大，已停止接收')
     }
-    const detail = error instanceof Error ? error.message : String(error)
-    throw new AppError('NETWORK_ERROR', `无法连接服务器，请检查网络连接（${detail}）`)
+    while (true) {
+      const { value, done } = await reader.read()
+      signal.throwIfAborted()
+      if (done) return Buffer.concat(chunks, total)
+      total += value.byteLength
+      if (total > limit) throw new AppError('API_RESPONSE_TOO_LARGE', '服务器返回的数据过大，已停止接收')
+      chunks.push(value)
+    }
+  } catch (error) {
+    cancel()
+    throw error
   } finally {
-    clearTimeout(timer)
+    signal.removeEventListener('abort', cancel)
+    reader.releaseLock()
   }
 }
 
+export type PngValidator = (bytes: Uint8Array) => Promise<void>
+
 export class CaoliaoApi {
-  constructor(private readonly config: ApiConfig) {}
+  constructor(private readonly config: ApiConfig, private readonly validatePng?: PngValidator) {}
 
   private headers(): Record<string, string> {
     const headers: Record<string, string> = {
-      'User-Agent': 'EzQR-Tools/7.4.0'
+      'User-Agent': 'EzQR-Tools/7.5.0'
     }
     if (this.config.apiKey) headers.Authorization = `Bearer ${this.config.apiKey}`
     return headers
@@ -54,6 +70,32 @@ export class CaoliaoApi {
     }
     if (!response.ok) {
       throw new AppError('API_HTTP', `服务器返回异常（HTTP ${response.status}）`)
+    }
+  }
+
+  private async request(
+    url: string,
+    init: RequestInit,
+    timeoutMilliseconds: number,
+    limit: number
+  ): Promise<Buffer> {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMilliseconds)
+    try {
+      const response = await fetch(url, { ...init, signal: controller.signal })
+      if (!response.ok) {
+        void response.body?.cancel().catch(() => undefined)
+        this.checkStatus(response)
+      }
+      return await readLimitedBody(response, limit, controller.signal)
+    } catch (error) {
+      if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
+        throw new AppError('NETWORK_TIMEOUT', '请求超时，请检查网络后重试')
+      }
+      if (error instanceof AppError) throw error
+      throw new AppError('NETWORK_ERROR', '无法连接服务器，请检查网络连接后重试')
+    } finally {
+      clearTimeout(timer)
     }
   }
 
@@ -80,22 +122,25 @@ export class CaoliaoApi {
       path.basename(name) || 'QRCode.png'
     )
 
-    const response = await fetchWithTimeout(
+    const response = await this.request(
       `${this.config.baseUrl}/read-qr-code`,
       {
         method: 'POST',
         headers: this.headers(),
         body: form
       },
-      90_000
+      90_000,
+      MAX_DECODE_RESPONSE_BYTES
     )
-    this.checkStatus(response)
 
     let payload: DecodePayload
     try {
-      payload = (await response.json()) as DecodePayload
+      payload = JSON.parse(new TextDecoder().decode(response)) as DecodePayload
     } catch {
       throw new AppError('API_INVALID_RESPONSE', '服务器返回内容无法解析')
+    }
+    if (!payload || typeof payload.code !== 'number') {
+      throw new AppError('API_INVALID_RESPONSE', '服务器返回的二维码内容格式无效')
     }
     if (payload.code !== 0) {
       throw new AppError(
@@ -104,10 +149,10 @@ export class CaoliaoApi {
       )
     }
     const contents = payload.data?.contents ?? []
-    if (!Array.isArray(contents)) {
+    if (!Array.isArray(contents) || contents.some((item) => typeof item !== 'string')) {
       throw new AppError('API_INVALID_RESPONSE', '服务器返回的二维码内容格式无效')
     }
-    return contents.map((item) => String(item))
+    return contents as string[]
   }
 
   async generateQr(
@@ -124,19 +169,21 @@ export class CaoliaoApi {
       border: String(qr.border),
       size: `${qr.size}x${qr.size}`
     })
-    const response = await fetchWithTimeout(
+    const bytes = await this.request(
       `${this.config.baseUrl}/create-qr-code?${params.toString()}`,
       { method: 'GET', headers: this.headers() },
-      timeoutMilliseconds
+      timeoutMilliseconds,
+      MAX_QR_SOURCE_BYTES
     )
-    this.checkStatus(response)
-    const bytes = Buffer.from(await response.arrayBuffer())
     if (!bytes.byteLength) {
       throw new AppError('EMPTY_RESPONSE', '服务器返回了空数据，请稍后重试')
     }
-    if (!bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
-      throw new AppError('INVALID_IMAGE', '服务器返回的数据不是有效 PNG 图片')
+    // A truncated stream may still decode if only the mandatory IEND chunk was lost.
+    if (!bytes.subarray(-PNG_END.length).equals(PNG_END)) {
+      throw new AppError('INVALID_IMAGE', '服务器返回的 PNG 文件不完整，请重试')
     }
+    if (this.validatePng) await this.validatePng(bytes)
+    else decodePixels(bytes)
     return bytes
   }
 

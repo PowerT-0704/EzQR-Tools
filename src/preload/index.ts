@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import { IPC } from '../shared/channels'
 import type {
+  AppErrorPayload,
   BootstrapData,
   ConversionRequest,
   ConversionResult,
@@ -14,6 +15,7 @@ import type {
   GenerateResult,
   HistoryRecord,
   MediaSelection,
+  MiniLinkResult,
   OperationProgress,
   QrToolApi,
   RebuildRequest,
@@ -36,7 +38,12 @@ function cleanInvokeError(error: unknown): Error {
 
 async function invoke<T>(channel: string, payload?: unknown): Promise<T> {
   try {
-    return (await ipcRenderer.invoke(channel, payload)) as T
+    const response = await ipcRenderer.invoke(channel, payload)
+    if (response?.operationError) {
+      const failure = response.operationError as AppErrorPayload
+      return Promise.reject(Object.assign(new Error(failure.message), { code: failure.code }))
+    }
+    return response as T
   } catch (error) {
     throw cleanInvokeError(error)
   }
@@ -56,6 +63,7 @@ const api: QrToolApi = {
   rebuild: (request: RebuildRequest) => invoke<RebuildResult>(IPC.rebuild, request),
   decode: (request: DecodeRequest) => invoke<DecodeResult>(IPC.decode, request),
   generate: (request: GenerateRequest) => invoke<GenerateResult>(IPC.generate, request),
+  miniLink: (request) => invoke<MiniLinkResult | null>(IPC.miniLink, request),
   chooseConversionImage: () => invoke<ConversionSource | null>(IPC.chooseConversionImage),
   prepareConversionImage: (path) => invoke<ConversionSource>(IPC.prepareConversionImage, path),
   convertImage: (request: ConversionRequest) => invoke<ConversionResult>(IPC.convertImage, request),
@@ -80,13 +88,15 @@ const api: QrToolApi = {
   openDataDirectory: () => invoke<void>(IPC.openDataDirectory),
   openAnnouncementFile: () => invoke<void>(IPC.openAnnouncementFile),
   openExternal: (url) => invoke<void>(IPC.openExternal, url),
-  openPath: (path) => invoke<void>(IPC.openPath, path),
+  openPath: (path) => invoke<boolean>(IPC.openPath, path),
   showInFolder: (path) => invoke<void>(IPC.showInFolder, path),
   copyText: (text) => invoke<void>(IPC.copyText, text),
   restart: () => invoke<void>(IPC.restart),
   minimizeWindow: () => invoke<void>(IPC.minimizeWindow),
   toggleMaximizeWindow: () => invoke<WindowState>(IPC.toggleMaximizeWindow),
   closeWindow: () => invoke<void>(IPC.closeWindow),
+  onPrepareClose: (listener) => subscribe(IPC.prepareClose, listener),
+  finishClose: (ready) => invoke<void>(IPC.finishClose, ready),
   getWindowState: () => invoke<WindowState>(IPC.getWindowState),
   pathForFile: (file: File) => webUtils.getPathForFile(file),
   onProgress: (listener) => subscribe<OperationProgress>(IPC.progress, listener),

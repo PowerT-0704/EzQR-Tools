@@ -28,9 +28,17 @@ export function useImageConversion() {
 
   async function select(path?: string): Promise<void> {
     await runTask('正在导入图片…', async () => {
-      const selection = path === undefined
-        ? await window.qrTool.chooseConversionImage()
-        : await window.qrTool.prepareConversionImage(path)
+      let selection: ConversionSource | null
+      try {
+        selection = path === undefined
+          ? await window.qrTool.chooseConversionImage()
+          : await window.qrTool.prepareConversionImage(path)
+      } catch (error) {
+        setSource(null)
+        setResult(null)
+        setSavedPath('')
+        throw error
+      }
       if (!selection) {
         setStatus(status)
         return

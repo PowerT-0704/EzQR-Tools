@@ -1,13 +1,13 @@
 import { useEffect, useState } from 'react'
+import { watchBackdropSize } from './watchBackdropSize'
 
-function drawSoftBackground(image: HTMLImageElement): HTMLCanvasElement {
+function drawSoftBackground(canvas: HTMLCanvasElement, image: HTMLImageElement): void {
   const width = Math.max(1, window.innerWidth)
   const height = Math.max(1, window.innerHeight)
-  const canvas = document.createElement('canvas')
   canvas.width = width
   canvas.height = height
   const context = canvas.getContext('2d')
-  if (!context) return canvas
+  if (!context) return
 
   const scale = Math.max(width / image.naturalWidth, height / image.naturalHeight)
   const drawWidth = image.naturalWidth * scale
@@ -29,7 +29,6 @@ function drawSoftBackground(image: HTMLImageElement): HTMLCanvasElement {
   wash.addColorStop(1, 'rgb(224 237 255 / 24%)')
   context.fillStyle = wash
   context.fillRect(0, 0, width, height)
-  return canvas
 }
 
 export function useSoftBackground(url: string): HTMLCanvasElement | null {
@@ -44,24 +43,29 @@ export function useSoftBackground(url: string): HTMLCanvasElement | null {
       return () => undefined
     }
 
+    const backdrop = document.createElement('canvas')
     const render = (): void => {
       if (active && image?.complete && image.naturalWidth > 0) {
-        setCanvas(drawSoftBackground(image))
+        drawSoftBackground(backdrop, image)
       }
     }
 
     image = new Image()
     image.crossOrigin = 'anonymous'
-    image.onload = render
+    image.onload = () => {
+      if (!active) return
+      render()
+      setCanvas(backdrop)
+    }
     image.onerror = () => {
       if (active) setCanvas(null)
     }
     image.src = url
-    window.addEventListener('resize', render)
+    const stop = watchBackdropSize(render)
 
     return () => {
       active = false
-      window.removeEventListener('resize', render)
+      stop()
       image = null
     }
   }, [url])

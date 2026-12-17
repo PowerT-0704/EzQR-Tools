@@ -1,4 +1,4 @@
-import { Plasma } from '@cruxgarden/plasma-ui'
+import { navigateVerticalTabs, Plasma } from './GlassControls'
 import type { WorkspaceId } from '../../../shared/types'
 
 interface WorkspaceNavProps {
@@ -47,7 +47,7 @@ const ITEMS: Array<{
   {
     id: 'convert',
     label: '透明与矢量',
-    description: 'PNG 去白底与 SVG',
+    description: '去白底与 SVG',
     icon: (
       <svg viewBox="0 0 24 24" aria-hidden="true">
         <path d="M4 4h10v10H4zM10 17v3h10V10h-3M4 9h10M9 4v10" />
@@ -73,7 +73,9 @@ export function WorkspaceNav({
       <div
         className="workspace-nav-track"
         role="tablist"
+        aria-label="工作区"
         aria-orientation="vertical"
+        onKeyDown={navigateVerticalTabs}
         style={{ '--active-workspace': activeIndex } as React.CSSProperties}
       >
         <span className="workspace-nav-thumb" aria-hidden="true" />
@@ -82,6 +84,9 @@ export function WorkspaceNav({
             key={item.id}
             type="button"
             role="tab"
+            id={`workspace-tab-${item.id}`}
+            aria-controls="workspace-panel"
+            tabIndex={value === item.id ? 0 : -1}
             aria-label={item.label}
             aria-selected={value === item.id}
             className={value === item.id ? 'active' : ''}
@@ -97,7 +102,7 @@ export function WorkspaceNav({
       </div>
       <div className="workspace-nav-note">
         <span className="nav-note-dot" />
-        本地工具 · 数据保存在本机
+        历史保存在本机
       </div>
     </Plasma>
   )

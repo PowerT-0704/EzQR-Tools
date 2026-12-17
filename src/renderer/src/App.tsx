@@ -11,6 +11,7 @@ import type {
   OperationProgress,
   QrExportFormat,
   RebuildResult,
+  RebuildTarget,
   SettingsPatch,
   UpdateInfo,
   WindowState,
@@ -22,9 +23,10 @@ import { PlasmaShell } from './components/PlasmaShell'
 import { PreviewDock } from './components/PreviewDock'
 import { TitleBar } from './components/TitleBar'
 import { WorkspaceNav } from './components/WorkspaceNav'
-import { paletteStyle } from './lib/appearance'
+import { useAppearanceTheme } from './lib/useAppearanceTheme'
 import { createOperationId, errorMessage, normalizeQrImage } from './lib/image'
 import { useImageConversion } from './lib/use-image-conversion'
+import { SquareLinkDialog } from './overlays/SquareLinkDialog'
 import { AnnouncementDialog } from './overlays/AnnouncementDialog'
 import { AlertDialog, type AlertState } from './overlays/AlertDialog'
 import { SettingsDialog } from './overlays/SettingsDialog'
@@ -32,9 +34,9 @@ import { GeneratePage } from './pages/GeneratePage'
 import { RebuildPage } from './pages/RebuildPage'
 import { DecodePage } from './pages/DecodePage'
 import { ConversionPage, ConversionPreview } from './pages/ConversionPage'
-import type { UiStatus } from './types'
+import type { MiniTarget, UiStatus } from './types'
 
-type DialogName = 'settings' | 'announcement' | 'history' | null
+type DialogName = { square: MiniTarget } | 'settings' | 'announcement' | 'history' | null
 
 function mergePatch(base: SettingsPatch, incoming: SettingsPatch): SettingsPatch {
   return {
@@ -73,6 +75,8 @@ function applyPatchLocally(current: AppSettingsView, patch: SettingsPatch): AppS
     historyLimit: patch.historyLimit ?? current.historyLimit,
     appearance: {
       ...current.appearance,
+      style: patch.appearance?.style ?? current.appearance.style,
+      tone: patch.appearance?.tone ?? current.appearance.tone,
       ...(patch.appearance?.palette !== undefined
         ? { palette: patch.appearance.palette }
         : {}),
@@ -101,6 +105,7 @@ function RendererFallbackNotice(): React.JSX.Element | null {
 function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
   const [workspace, setWorkspace] = useState<WorkspaceId>('rebuild')
   const [settings, setSettings] = useState(boot.settings)
+  useAppearanceTheme(settings.appearance)
   const [history, setHistory] = useState(boot.history)
   const [apiStatus, setApiStatus] = useState<ApiStatus>({
     ok: null,
@@ -120,6 +125,8 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
 
   const [rebuildBusy, setRebuildBusy] = useState(false)
   const rebuildInFlight = useRef(false)
+  const choosing = useRef(false)
+  const [overwrite, setOverwrite] = useState(false)
   const [rebuildSelection, setRebuildSelection] = useState<MediaSelection | null>(null)
   const [rebuildStatus, setRebuildStatus] = useState<UiStatus>({
     kind: 'idle',
@@ -147,10 +154,13 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
     message: '等待输入内容…'
   })
   const [generateResult, setGenerateResult] = useState<GenerateResult | null>(null)
+  const [generatedInput, setGeneratedInput] = useState('')
+  const [generationFailed, setGenerationFailed] = useState(false)
   const [fileMessage, setFileMessage] = useState('')
   const [fileWarning, setFileWarning] = useState(false)
   const [lastSavedPath, setLastSavedPath] = useState('')
 
+  const retryTarget = useRef<RebuildTarget | undefined>(undefined)
   const rebuildOperation = useRef('')
   const generateOperation = useRef('')
   const pendingPatch = useRef<SettingsPatch>({})
@@ -228,6 +238,7 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
+      if (alert || (dialog && !(dialog === 'history' && event.key.toLowerCase() === 'h'))) return
       if (!(event.ctrlKey || event.metaKey)) return
       if (event.key === '1') {
         event.preventDefault()
@@ -252,36 +263,47 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [alert, dialog])
 
-  const writeSettings = useCallback(
-    (patch: SettingsPatch): Promise<void> => {
-      queuedPatches.current.push(patch)
-      const write = settingsWriteQueue.current.then(async () => {
+  const flushSettings = useCallback((): Promise<void> => {
+    if (settingsTimer.current !== null) {
+      window.clearTimeout(settingsTimer.current)
+      settingsTimer.current = null
+    }
+    // Serialize the entire drain. A close during a failed write must either
+    // persist the restored patch or reject before acknowledging the close.
+    const flush = settingsWriteQueue.current.then(async () => {
+      while (Object.keys(pendingPatch.current).length) {
+        const patch = pendingPatch.current
+        pendingPatch.current = {}
+        queuedPatches.current.push(patch)
         try {
           const next = await window.qrTool.updateSettings(patch)
           queuedPatches.current.shift()
           receiveSettings(next)
         } catch (error) {
           queuedPatches.current.shift()
+          pendingPatch.current = mergePatch(patch, pendingPatch.current)
           throw error
         }
-      })
-      // A failed write must not prevent later user changes from being saved.
-      settingsWriteQueue.current = write.catch(() => undefined)
-      return write
-    },
-    [receiveSettings]
-  )
+      }
+    })
+    settingsWriteQueue.current = flush.catch(() => undefined)
+    return flush
+  }, [receiveSettings])
 
-  const flushSettings = useCallback(async (): Promise<void> => {
-    if (settingsTimer.current !== null) {
-      window.clearTimeout(settingsTimer.current)
-      settingsTimer.current = null
+  useEffect(() => window.qrTool.onPrepareClose(() => {
+    if (rebuildInFlight.current || generateInFlight.current) {
+      void window.qrTool.finishClose(false)
+      showToast('正在处理文件，请完成后再关闭窗口')
+      return
     }
-    const patch = pendingPatch.current
-    pendingPatch.current = {}
-    if (!Object.keys(patch).length) return
-    await writeSettings(patch)
-  }, [writeSettings])
+    void flushSettings().then(() => window.qrTool.finishClose(true)).catch((error: unknown) => {
+      void window.qrTool.finishClose(false)
+      openAlert({
+        title: '未能保存设置或迁移数据',
+        message: errorMessage(error) + '。请检查目录权限后重试。'
+      })
+    })
+  }), [flushSettings, openAlert, showToast])
 
   const scheduleSettingsPatch = useCallback(
     (patch: SettingsPatch): void => {
@@ -328,7 +350,10 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
       const result = await window.qrTool.decode({ operationId, path: source.path, normalizedPng })
       setDecodeSelection({ ...source, previewUrl: result.sourcePreviewUrl })
       setDecodeResult(result)
-      setDecodeStatus({ kind: 'success', message: `解析完成，识别到 ${result.contents.length} 个二维码` })
+      const mixed = result.targets.some((entry) => entry.kind === 'mini')
+      setDecodeStatus({ kind: 'success', message: mixed
+        ? '已识别微信小程序码 · 本地处理'
+        : `解析完成，识别到 ${result.contents.length} 个二维码` })
     } catch (error) {
       setDecodeStatus({ kind: 'error', message: errorMessage(error) })
     } finally {
@@ -339,7 +364,8 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
   }, [])
 
   const chooseDecodeImage = useCallback(async (): Promise<void> => {
-    if (decodeInFlight.current) return
+    if (decodeInFlight.current || choosing.current) return
+    choosing.current = true
     try {
       const selection = await window.qrTool.chooseImage()
       if (selection) await beginDecode(selection)
@@ -347,14 +373,18 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
       setDecodeResult(null)
       setDecodeSelection(null)
       setDecodeStatus({ kind: 'error', message: errorMessage(error) })
+    } finally {
+      choosing.current = false
     }
   }, [beginDecode])
 
   const beginRebuild = useCallback(
-    async (selection: MediaSelection): Promise<void> => {
+    async (selection: MediaSelection, target?: RebuildTarget): Promise<void> => {
       if (rebuildInFlight.current) return
       rebuildInFlight.current = true
       const qr = { ...settings.qr }
+      retryTarget.current = target
+      if (target?.localOnly) qr.engine = 'local'
       const format = qr.engine === 'local' ? rebuildFormat : 'png'
       setWorkspace('rebuild')
       setRebuildSelection(selection)
@@ -364,39 +394,47 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
       setRebuildResult(null)
       setRebuildStatus({ kind: 'busy', message: '正在读取并转换图片…' })
       try {
-        const normalizedPng = await normalizeQrImage(selection.previewUrl)
+        await flushSettings()
+        const source = await window.qrTool.prepareDroppedImage(selection.path)
+        setRebuildSelection(source)
+        const normalizedPng = await normalizeQrImage(source.previewUrl)
         const result = await window.qrTool.rebuild({
           operationId,
           path: selection.path,
           qr,
           format,
-          normalizedPng: qr.engine === 'local' ? normalizedPng : undefined
+          target, overwrite, normalizedPng
         })
         setRebuildResult(result)
-        const extra =
-          result.contents.length > 1
-            ? `（共检测到 ${result.contents.length} 个二维码，已取第一个）`
-            : ''
-        setRebuildStatus({ kind: 'success', message: `重构完成${extra}` })
-        showToast('二维码重构成功')
+        const mini = result.targets[result.targetIndex]?.kind === 'mini'
+        const extra = result.targets.length > 1
+          ? `（共检测到 ${result.targets.length} 个二维码，已取第 ${result.targetIndex + 1} 个）` : ''
+        setRebuildStatus({ kind: 'success', message: mini ? '小程序码重构完成 · 本地' : '重构完成' + extra })
+        showToast(result.warning ?? (mini ? '几何重构完成，请用微信核对扫码结果' : '二维码重构成功'))
       } catch (error) {
         setRebuildStatus({ kind: 'error', message: errorMessage(error) })
       } finally {
+        setOverwrite(false)
         rebuildInFlight.current = false
         setRebuildBusy(false)
         rebuildOperation.current = ''
       }
     },
-    [settings.qr, rebuildFormat, showToast]
+    [settings.qr, rebuildFormat, overwrite, flushSettings, showToast]
   )
 
   const chooseImage = useCallback(async (): Promise<void> => {
-    if (rebuildInFlight.current) return
+    if (rebuildInFlight.current || choosing.current) return
+    choosing.current = true
     try {
       const selection = await window.qrTool.chooseImage()
       if (selection) await beginRebuild(selection)
     } catch (error) {
+      setRebuildSelection(null)
+      setRebuildResult(null)
       setRebuildStatus({ kind: 'error', message: errorMessage(error) })
+    } finally {
+      choosing.current = false
     }
   }, [beginRebuild])
 
@@ -412,6 +450,7 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
     setGenerateBusy(true)
     setGenerateStatus({ kind: 'busy', message: '正在生成二维码…' })
     try {
+      await flushSettings()
       const result = await window.qrTool.generate({
         operationId,
         content,
@@ -419,22 +458,26 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
         qr: { ...settings.qr }
       })
       setGenerateResult(result)
+      setGeneratedInput(content)
+      setGenerationFailed(false)
       setLastSavedPath('')
-      setGenerateStatus({ kind: 'success', message: '生成成功，可下载保存' })
+      setGenerateStatus({ kind: 'success', message: result.warning ?? '生成成功，可下载保存' })
     } catch (error) {
+      setGenerationFailed(true)
       setGenerateStatus({ kind: 'error', message: errorMessage(error) })
     } finally {
       setGenerateBusy(false)
       generateInFlight.current = false
       generateOperation.current = ''
     }
-  }, [content, generateFormat, settings.qr])
+  }, [content, generateFormat, settings.qr, flushSettings])
 
   const saveGenerated = useCallback(async (): Promise<void> => {
     if (!generateResult || generateInFlight.current) return
     generateInFlight.current = true
     setGenerateSaveBusy(true)
     try {
+      await flushSettings()
       const result = await window.qrTool.saveQr({
         operationId: createOperationId('save'),
         kind: 'generated',
@@ -443,14 +486,14 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
       if (!result) return
       setLastSavedPath(result.savedPath)
       setGenerateStatus({ kind: 'success', message: `已保存：${result.savedPath}` })
-      showToast('二维码已保存')
+      showToast(result.warning ?? '二维码已保存')
     } catch (error) {
       setGenerateStatus({ kind: 'error', message: errorMessage(error) })
     } finally {
       generateInFlight.current = false
       setGenerateSaveBusy(false)
     }
-  }, [generateResult, showToast])
+  }, [generateResult, showToast, flushSettings])
 
   const importText = useCallback(async (): Promise<void> => {
     try {
@@ -492,8 +535,12 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
 
   const copyText = useCallback(
     async (text: string): Promise<void> => {
-      await window.qrTool.copyText(text)
-      showToast(text.length > 40 ? '内容已复制' : `已复制：${text}`)
+      try {
+        await window.qrTool.copyText(text)
+        showToast(text.length > 40 ? '内容已复制' : `已复制：${text}`)
+      } catch (reason) {
+        showToast('复制失败，' + errorMessage(reason))
+      }
     },
     [showToast]
   )
@@ -503,6 +550,7 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
       event.preventDefault()
       dragDepth.current = 0
       setDragging(false)
+      if (dialog || alert || choosing.current) return
       const file = event.dataTransfer.files[0]
       if (!file) return
       if (workspace === 'convert') {
@@ -511,6 +559,7 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
       }
       const decodeOnly = workspace === 'decode'
       if (decodeOnly ? decodeInFlight.current : rebuildInFlight.current) return
+      choosing.current = true
       try {
         const filePath = window.qrTool.pathForFile(file)
         if (!filePath) throw new Error('无法获取拖入文件的本地路径')
@@ -524,16 +573,21 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
           setDecodeStatus({ kind: 'error', message: errorMessage(error) })
         } else {
           setWorkspace('rebuild')
+          setRebuildResult(null)
+          setRebuildSelection(null)
           setRebuildStatus({ kind: 'error', message: errorMessage(error) })
         }
+      } finally {
+        choosing.current = false
       }
     },
-    [beginRebuild, beginDecode, selectConversionImage, workspace]
+    [beginRebuild, beginDecode, selectConversionImage, workspace, alert, dialog]
   )
 
   const reuseHistory = useCallback(
     (record: HistoryRecord): void => {
       setContent(record.content)
+      setFileMessage('')
       setWorkspace('generate')
       setDialog(null)
       showToast('历史内容已回填')
@@ -555,35 +609,39 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
 
   const chooseDataDirectory = useCallback(async (): Promise<void> => {
     try {
+      await flushSettings()
       const result = await window.qrTool.chooseDataDirectory()
       if (!result) return
       openAlert({
-        title: '数据目录已切换',
+        title: '切换数据目录',
         message: result.message,
-        confirmLabel: '立即重启',
+        confirmLabel: '迁移并重启',
         onConfirm: () => window.qrTool.restart()
       })
     } catch (error) {
       showToast(errorMessage(error))
     }
-  }, [openAlert, showToast])
+  }, [openAlert, showToast, flushSettings])
 
   const resetDataDirectory = useCallback((): void => {
     openAlert({
       title: '恢复默认数据目录',
-      message: '配置与历史记录将迁回程序目录，并在重启后生效。确定继续吗？',
+      message: '配置与历史记录将迁回程序目录。已有的不同文件会先备份。确定迁移并重启吗？',
       confirmLabel: '恢复并重启',
       onConfirm: async () => {
         try {
-          const result = await window.qrTool.resetDataDirectory()
+          await flushSettings()
+          await window.qrTool.resetDataDirectory()
           await window.qrTool.restart()
-          showToast(result.message)
         } catch (error) {
           showToast(errorMessage(error))
         }
       }
     })
-  }, [openAlert, showToast])
+  }, [openAlert, showToast, flushSettings])
+
+  const activeEngine = workspace === 'rebuild' && rebuildResult?.targets.some((item) => item.kind === 'mini')
+    ? 'local' : settings.qr.engine
 
   return (
     <PlasmaShell
@@ -592,9 +650,9 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
     >
       <div
         className="app-shell"
-        style={paletteStyle(settings.appearance.palette)}
         onDragEnter={(event) => {
           event.preventDefault()
+          if (dialog || alert) return
           dragDepth.current += 1
           setDragging(true)
         }}
@@ -604,7 +662,7 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
         }}
         onDragOver={(event) => {
           event.preventDefault()
-          event.dataTransfer.dropEffect = 'copy'
+          event.dataTransfer.dropEffect = dialog || alert ? 'none' : 'copy'
         }}
         onDrop={(event) => void onDrop(event)}
       >
@@ -613,7 +671,7 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
           maximized={windowState.maximized}
           apiOk={apiStatus.ok}
           apiBusy={apiBusy}
-          qrEngine={settings.qr.engine}
+          qrEngine={activeEngine}
           historyOpen={dialog === 'history'}
           historyCount={history.length}
           updateAvailable={updateInfo?.status === 'available'}
@@ -637,23 +695,40 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
             }}
           />
 
-          <section className="task-area" aria-live="polite">
+          <section className="task-area" aria-live="polite" id="workspace-panel"
+            role="tabpanel" aria-labelledby={`workspace-tab-${workspace}`}>
             {workspace === 'rebuild' ? (
               <RebuildPage
                 qrEngine={settings.qr.engine}
+                onSquare={(square) => setDialog({ square })}
+                overwrite={overwrite}
+                onOverwrite={setOverwrite}
+                onRebuild={(index) => {
+                  const expected = rebuildResult?.targets[index]
+                  if (rebuildSelection && rebuildResult && expected) void beginRebuild(rebuildSelection, {
+                    index, expected, fingerprint: rebuildResult.fingerprint, localOnly: rebuildResult.engine === 'local'
+                  })
+                }}
                 format={rebuildFormat}
                 onFormatChange={setRebuildFormat}
                 busy={rebuildBusy}
                 status={rebuildStatus}
                 result={rebuildResult}
                 onRetry={rebuildSelection && rebuildStatus.kind === 'error'
-                  ? () => void beginRebuild(rebuildSelection) : undefined}
+                  ? () => void beginRebuild(rebuildSelection, retryTarget.current) : undefined}
                 onChoose={() => void chooseImage()}
                 onOpenImage={(path) => void window.qrTool.openPath(path)}
                 onCopy={(text) => void copyText(text)}
               />
             ) : workspace === 'decode' ? (
               <DecodePage
+                onSquare={(square) => setDialog({ square })}
+                onRound={(index) => {
+                  const expected = decodeResult?.targets[index]
+                  if (decodeSelection && decodeResult && expected) void beginRebuild(decodeSelection, {
+                    index, expected, fingerprint: decodeResult.fingerprint, localOnly: true
+                  })
+                }}
                 busy={decodeBusy}
                 status={decodeStatus}
                 result={decodeResult}
@@ -671,10 +746,14 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
                 onFormatChange={setGenerateFormat}
                 content={content}
                 busy={generateBusy || generateSaveBusy}
-                status={generateStatus}
+                status={generateResult && generatedInput !== content && !generateBusy && generateStatus.kind === 'success'
+                  ? { kind: 'idle', message: '输入已变更，请重新生成' } : generateStatus}
                 fileMessage={fileMessage}
                 fileWarning={fileWarning}
-                onContentChange={setContent}
+                onContentChange={(next) => {
+                  setContent(next)
+                  setFileMessage('')
+                }}
                 onGenerate={() => void beginGenerate()}
                 onImportText={() => void importText()}
                 onCopy={(text) => void copyText(text)}
@@ -688,11 +767,21 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
               workspace={workspace}
               rebuildResult={rebuildResult}
               generateResult={generateResult}
+              stale={generationFailed || generatedInput !== content}
               lastSavedPath={lastSavedPath}
               saveDisabled={generateBusy || generateSaveBusy}
               onOpenImage={(path) => void window.qrTool.openPath(path)}
               onOpenFolder={(kind) => void window.qrTool.openOutputDirectory(kind)}
-              onSave={() => void saveGenerated()}
+              onSave={() => {
+                if (generationFailed || generatedInput !== content) {
+                  openAlert({
+                    title: '保存上次生成的二维码？',
+                    message: '当前预览对应上次成功生成的内容。要保存当前输入，请先取消并重新生成。',
+                    confirmLabel: '保存上次结果',
+                    onConfirm: saveGenerated
+                  })
+                } else void saveGenerated()
+              }}
             />}
           </div>
         </main>
@@ -703,33 +792,39 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
           authorEmail={boot.authorEmail}
           apiStatus={apiStatus}
           apiBusy={apiBusy}
-          qrEngine={settings.qr.engine}
+          qrEngine={activeEngine}
           onRecheck={() => void checkApi()}
           onCopyEmail={() => void copyText(boot.authorEmail)}
         />
 
-        {dragging && (
+        {dragging && !dialog && !alert && (
           <div className="drop-overlay" aria-hidden="true">
             <div>
               <strong>{workspace === 'convert' ? '释放以导入 PNG' : '释放以解析二维码'}</strong>
-              <span>{workspace === 'convert' ? '导入后选择转换方式' : workspace === 'decode' ? '仅在本机解析，不生成新图片' : '图片会自动进入重构工作区'}</span>
+              <span>{workspace === 'convert' ? '导入后选择转换方式' : workspace === 'decode' ? '仅在本机解析，不生成新图片' : settings.qr.engine === 'caoliao' ? '普通码将上传草料并自动保存，小程序码在本机处理' : '在本机重构并自动保存'}</span>
             </div>
           </div>
         )}
-        <RendererFallbackNotice />
+        {settings.appearance.style !== 'glass' && <RendererFallbackNotice />}
         {toast && (
           <div className="toast" role="status" aria-live="polite">
             {toast}
           </div>
         )}
 
+        {dialog && typeof dialog === 'object' && (
+          <SquareLinkDialog target={dialog.square} settings={settings} flushSettings={flushSettings} onClose={() => setDialog(null)} />
+        )}
         {dialog === 'settings' && (
           <SettingsDialog
             appVersion={boot.appVersion}
             settings={settings}
             updateInfo={updateInfo}
             updateBusy={updateBusy}
-            onClose={() => setDialog(null)}
+            onClose={() => {
+              setDialog(null)
+              void flushSettings().catch((error: unknown) => showToast(errorMessage(error)))
+            }}
             onPatch={scheduleSettingsPatch}
             onChooseBackground={async () => {
               try {
@@ -779,7 +874,7 @@ function Workspace({ boot }: { boot: BootstrapData }): React.JSX.Element {
             records={history}
             onClose={() => setDialog(null)}
             onReuse={reuseHistory}
-            onOpenPath={(path) => void window.qrTool.openPath(path)}
+            onOpenPath={(path) => window.qrTool.openPath(path)}
             onClear={requestClearHistory}
           />
         )}
@@ -834,7 +929,7 @@ export default function App(): React.JSX.Element {
       </div>
     )
   }
-  if (!boot) return <LoadingScreen message="正在准备浅色玻璃界面…" />
+  if (!boot) return <LoadingScreen message="正在准备工作台…" />
 
   return <Workspace boot={boot} />
 }

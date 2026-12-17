@@ -2,9 +2,9 @@ import { readFile } from 'node:fs/promises'
 
 const FALLBACK_ANNOUNCEMENT = `# 开发公告
 
-**当前版本：v7.4.0**
+**当前版本：v7.5.0**
 
-易码 EzQR-Tools 是来自 CDUT 的二维码解析与生成工具。本地生码和重构新增透明 PNG 与 SVG，独立“透明与矢量”工作区支持 PNG 去白底、转 SVG 和一步转换。
+易码 EzQR-Tools 是来自 CDUT 的二维码解析与生成工具。本版支持微信小程序码本地解码、圆形重构、方码生成和实扫后记住同页链接。仅文本方码用于保存原文。
 `
 
 export class AnnouncementStore {

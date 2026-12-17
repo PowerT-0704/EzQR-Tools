@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import type { AppearanceSettings, HistoryRecord } from '../../../shared/types'
 import { truncateMiddle } from '../../../shared/format'
 import { ModalShell } from './ModalShell'
@@ -7,7 +8,7 @@ interface HistoryDialogProps {
   records: HistoryRecord[]
   onClose: () => void
   onReuse: (record: HistoryRecord) => void
-  onOpenPath: (path: string) => void
+  onOpenPath: (path: string) => Promise<boolean>
   onClear: () => void
 }
 
@@ -19,6 +20,12 @@ export function HistoryDialog({
   onOpenPath,
   onClear
 }: HistoryDialogProps): React.JSX.Element {
+  const [unavailable, setUnavailable] = useState<Record<string, boolean>>({})
+  async function openFile(path: string): Promise<void> {
+    const opened = await onOpenPath(path)
+    setUnavailable((previous) => ({ ...previous, [path]: !opened }))
+  }
+
   return (
     <ModalShell
       appearance={appearance}
@@ -45,6 +52,9 @@ export function HistoryDialog({
                 <span className={`history-kind ${record.type}`}>
                   {record.type === 'generate' ? '生成' : '重构'}
                 </span>
+                <span className="history-file-state" data-unavailable={Boolean(unavailable[record.savedPath])}>
+                  {!record.savedPath ? '未另存' : unavailable[record.savedPath] ? '无法打开 · 请核对路径' : '已保存'}
+                </span>
                 <time>{record.time}</time>
               </div>
               <p title={record.content}>{record.content}</p>
@@ -58,7 +68,7 @@ export function HistoryDialog({
                   </button>
                 )}
                 {record.savedPath && (
-                  <button type="button" onClick={() => onOpenPath(record.savedPath)}>
+                  <button type="button" onClick={() => void openFile(record.savedPath)} onDoubleClick={(event) => event.stopPropagation()}>
                     打开文件
                   </button>
                 )}

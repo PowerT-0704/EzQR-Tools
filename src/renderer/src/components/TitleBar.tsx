@@ -1,6 +1,5 @@
-import { Plasma } from '@cruxgarden/plasma-ui'
 import type { QrSettings, WindowState } from '../../../shared/types'
-import { GlassButton } from './GlassControls'
+import { GlassButton, Plasma } from './GlassControls'
 
 interface TitleBarProps {
   localTask: 'decode' | 'convert' | null
@@ -44,7 +43,7 @@ export function TitleBar({
         <img className="brand-logo" src="./logo.png" alt="" draggable={false} />
         <div className="brand-copy">
           <strong>易码 EzQR-Tools</strong>
-          <span>轻盈液态玻璃二维码工作台</span>
+          <span>本地优先的二维码工作台</span>
         </div>
         <span
           className={`header-status ${localTask || qrEngine === 'local' || apiOk === true ? 'is-online' : apiOk === false ? 'is-offline' : apiBusy ? 'is-checking' : ''}`}

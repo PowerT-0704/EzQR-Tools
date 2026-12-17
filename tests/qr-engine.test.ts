@@ -141,7 +141,7 @@ describe('LocalQrEngine', () => {
   it('matches the independently decoded reference fixture after regenerating', async () => {
     const fixture = await readFile(path.join(import.meta.dirname, 'fixtures', 'qr-sample.png'))
     const reference = decodePng(fixture)
-    expect(reference.data).toBe('wxp://f2f0lXAbpx9HDakSYhgZCO71HrkRlP7riDo7Qaf4ph0Bx2g')
+    expect(reference.data).toBe('wxp://example.invalid/ezqr-test-only')
     const bytes = await new LocalQrEngine().encode(reference.data, defaults)
     expect(decodePng(bytes).data).toBe(reference.data)
   })
@@ -215,7 +215,7 @@ describe('SVG export', () => {
 
 describe('CaoliaoQrEngine', () => {
   it('preserves content and wraps byte-based online decode', async () => {
-    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1])
+    const png = new Uint8Array(await new LocalQrEngine().encode('  content\n ', defaults))
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(new Response(png))
       .mockResolvedValueOnce(new Response(JSON.stringify({ code: 0, data: { contents: ['decoded'] } })))

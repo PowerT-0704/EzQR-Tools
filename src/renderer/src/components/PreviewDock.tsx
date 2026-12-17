@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Plasma } from '@cruxgarden/plasma-ui'
+import { Plasma } from './GlassControls'
 import { QR_FORMATS } from '../../../shared/qr-formats'
 import type { GenerateResult, MediaSelection, RebuildResult, WorkspaceId } from '../../../shared/types'
 
@@ -9,6 +9,7 @@ interface PreviewDockProps {
   rebuildResult: RebuildResult | null
   generateResult: GenerateResult | null
   lastSavedPath: string
+  stale: boolean
   saveDisabled: boolean
   onOpenImage: (path: string) => void
   onOpenFolder: (kind: 'rebuilt' | 'generated') => void
@@ -21,6 +22,7 @@ export function PreviewDock({
   rebuildResult,
   generateResult,
   lastSavedPath,
+  stale,
   saveDisabled,
   onOpenImage,
   onOpenFolder,
@@ -98,6 +100,7 @@ export function PreviewDock({
           />
           <button
             type="button"
+            aria-pressed={imageView === 'rebuilt'}
             className={imageView === 'rebuilt' ? 'active' : ''}
             onClick={() => setImageView('rebuilt')}
           >
@@ -105,6 +108,7 @@ export function PreviewDock({
           </button>
           <button
             type="button"
+            aria-pressed={imageView === 'source'}
             className={imageView === 'source' ? 'active' : ''}
             onClick={() => setImageView('source')}
           >
@@ -143,7 +147,8 @@ export function PreviewDock({
           </>
         ) : hasGenerate ? (
           <>
-            <span>{lastSavedPath ? '最近保存' : '生成信息'}</span>
+            {stale ? <span className="stale-hint" role="status">上次生成 · 请重新生成以更新预览</span>
+              : <span>{lastSavedPath ? '最近保存' : '生成信息'}</span>}
             <code title={lastSavedPath || generateResult.info}>
               {lastSavedPath || generateResult.info}
             </code>
@@ -177,7 +182,7 @@ export function PreviewDock({
         ) : hasGenerate ? (
           <>
             <button type="button" className="primary-button" disabled={saveDisabled} onClick={onSave}>
-              下载二维码
+              {stale ? '下载上次结果' : '下载二维码'}
             </button>
             <button
               type="button"

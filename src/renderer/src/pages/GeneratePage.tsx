@@ -1,4 +1,4 @@
-import { Plasma } from '@cruxgarden/plasma-ui'
+import { Plasma } from '../components/GlassControls'
 import { UI_TEXT_LIMIT } from '../../../shared/constants'
 import type { QrExportFormat, QrSettings } from '../../../shared/types'
 import { QrFormatSelect } from '../components/QrFormatSelect'
@@ -55,6 +55,7 @@ export function GeneratePage({
 
         <textarea
           className="content-input"
+          aria-label="输入文本或链接"
           value={content}
           spellCheck={false}
           maxLength={UI_TEXT_LIMIT}

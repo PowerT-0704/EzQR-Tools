@@ -19,6 +19,8 @@ export interface MaterialSettings {
 }
 
 export interface AppearanceSettings {
+  style?: 'liquid' | 'glass'
+  tone?: 'light' | 'dark' | 'system'
   palette: PaletteName
   backgroundImage: string
   material: MaterialSettings
@@ -80,6 +82,8 @@ export interface SettingsPatch {
   qr?: Partial<QrSettings>
   historyLimit?: number
   appearance?: {
+    style?: AppearanceSettings['style']
+    tone?: AppearanceSettings['tone']
     palette?: PaletteName
     backgroundImage?: string
     material?: Partial<MaterialSettings>
@@ -123,7 +127,43 @@ export interface GeneratedPreview {
   previewUrl: string
 }
 
-export interface RebuildResult {
+export type MiniPayload =
+  | { status: 'verified'; text: string; type: 'url' | 'opaque'; mask: number; corrected: number; total: number; parity: number }
+  | { status: 'unavailable' }
+
+export type ScanTarget =
+  | { kind: 'qr'; text: string }
+  | { kind: 'mini'; verified: boolean; payload?: MiniPayload }
+
+export interface MiniLinkRequest {
+  action: 'lookup' | 'confirm' | 'forget'
+  payload: string
+  recordId?: string
+}
+
+export interface MiniLinkResult {
+  content: string
+  verifiedAt: string
+}
+
+export interface RebuildTarget {
+  index: number
+  fingerprint: string
+  expected: ScanTarget
+  localOnly: boolean
+}
+
+export interface ScanInfo {
+  fingerprint: string
+  width: number
+  height: number
+  targets: ScanTarget[]
+}
+
+export interface RebuildResult extends ScanInfo {
+  targetIndex: number
+  engine: QrEngineId
+  warning?: string
   format: QrExportFormat
   contents: string[]
   content: string
@@ -133,7 +173,7 @@ export interface RebuildResult {
   rebuiltPreviewUrl: string
 }
 
-export interface DecodeResult {
+export interface DecodeResult extends ScanInfo {
   contents: string[]
   sourcePath: string
   sourcePreviewUrl: string
@@ -143,9 +183,11 @@ export interface DecodeRequest {
   operationId: string
   path: string
   normalizedPng: Uint8Array
+  forSquare?: boolean
 }
 
 export interface GenerateResult {
+  warning?: string
   format: QrExportFormat
   info: string
   previewUrl: string
@@ -171,10 +213,11 @@ export interface ConversionResult {
 export interface SaveQrRequest {
   operationId: string
   resultId: string
-  kind: 'generated' | 'converted'
+  kind: 'generated' | 'converted' | 'square'
 }
 
 export interface SaveQrResult {
+  warning?: string
   savedPath: string
 }
 
@@ -213,6 +256,8 @@ export interface BootstrapData {
 }
 
 export interface RebuildRequest {
+  overwrite?: boolean
+  target?: RebuildTarget
   format?: QrExportFormat
   normalizedPng?: Uint8Array
   operationId: string
@@ -221,6 +266,9 @@ export interface RebuildRequest {
 }
 
 export interface GenerateRequest {
+  squareLink?: boolean
+  miniPayload?: string
+  squareRaw?: boolean
   format?: QrExportFormat
   operationId: string
   content: string
@@ -239,6 +287,7 @@ export interface QrToolApi {
   rebuild(request: RebuildRequest): Promise<RebuildResult>
   decode(request: DecodeRequest): Promise<DecodeResult>
   generate(request: GenerateRequest): Promise<GenerateResult>
+  miniLink(request: MiniLinkRequest): Promise<MiniLinkResult | null>
   chooseConversionImage(): Promise<ConversionSource | null>
   prepareConversionImage(path: string): Promise<ConversionSource>
   convertImage(request: ConversionRequest): Promise<ConversionResult>
@@ -258,13 +307,15 @@ export interface QrToolApi {
   openDataDirectory(): Promise<void>
   openAnnouncementFile(): Promise<void>
   openExternal(url: string): Promise<void>
-  openPath(path: string): Promise<void>
+  openPath(path: string): Promise<boolean>
   showInFolder(path: string): Promise<void>
   copyText(text: string): Promise<void>
   restart(): Promise<void>
   minimizeWindow(): Promise<void>
   toggleMaximizeWindow(): Promise<WindowState>
   closeWindow(): Promise<void>
+  onPrepareClose(listener: () => void): () => void
+  finishClose(ready: boolean): Promise<void>
   getWindowState(): Promise<WindowState>
   pathForFile(file: File): string
   onProgress(listener: (event: OperationProgress) => void): () => void

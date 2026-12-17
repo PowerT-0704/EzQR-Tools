@@ -1,8 +1,7 @@
 import { useEffect, useState } from 'react'
-import { Plasma } from '@cruxgarden/plasma-ui'
 import type { ApiStatus, QrSettings } from '../../../shared/types'
 import { formatClock } from '../../../shared/format'
-import { GlassButton } from './GlassControls'
+import { GlassButton, Plasma } from './GlassControls'
 
 interface FooterProps {
   localTask: 'decode' | 'convert' | null
@@ -76,8 +75,8 @@ export function Footer({
         <button type="button" className="link-button" onClick={onCopyEmail}>
           {authorEmail}
         </button>
-        <span>·</span>
-        <span>当前时间：{clock}</span>
+        <span className="clock-divider">·</span>
+        <span className="footer-clock">当前时间：{clock}</span>
         <span>·</span>
         <span>版本 v{appVersion}</span>
       </div>

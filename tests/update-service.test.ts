@@ -139,4 +139,26 @@ describe('update service', () => {
     expect(result.status).toBe('error')
     expect(result.message).toContain('检查更新超时')
   })
+
+  it('reports AbortSignal timeout reasons while fetching headers and reading bodies', async () => {
+    for (const stage of ['headers', 'body']) {
+      const result = await checkForLatestRelease({
+        currentVersion: '7.0.0',
+        timeoutMs: 5,
+        fetchImpl: async (_, init) => {
+          const signal = init!.signal!
+          if (stage === 'headers') {
+            return new Promise<Response>((_, reject) =>
+              signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+          }
+          return new Response(new ReadableStream({
+            start(controller) {
+              signal.addEventListener('abort', () => controller.error(signal.reason), { once: true })
+            }
+          }))
+        }
+      })
+      expect(result.message).toContain('检查更新超时')
+    }
+  })
 })

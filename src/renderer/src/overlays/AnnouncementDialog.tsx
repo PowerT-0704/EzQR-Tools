@@ -50,7 +50,7 @@ export function AnnouncementDialog({
           <strong>关于本项目</strong>
           <p>
             易码 EzQR-Tools 是来自 CDUT 的学生项目，使用 Electron、React 与 Plasma UI 构建。
-            二维码解读和生成由草料开放接口提供，本地配置与历史数据保存在程序目录。
+            独立解析和图层转换在本机完成。图片重构和文本生成默认离线处理，也可手动切换到草料在线接口。
           </p>
         </section>
       </div>

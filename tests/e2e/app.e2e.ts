@@ -1,5 +1,5 @@
 import { createServer, type Server } from 'node:http'
-import { mkdtemp, mkdir, readFile, readdir, rm, stat, truncate, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, readdir, rename, rm, stat, truncate, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import QRCode from 'qrcode'
@@ -26,7 +26,7 @@ let electronApp: ElectronApplication
 let page: Page
 let dataRoot: string
 let outputRoot: string
-let mockReleaseTag = 'v7.5.0'
+let mockReleaseTag = 'v7.6.0'
 const rendererErrors: string[] = []
 const qrRequests: string[] = []
 
@@ -291,13 +291,16 @@ test.beforeAll(async () => {
     }
   })
   await page.waitForSelector('.app-shell')
-  expect(await page.evaluate(async () => (await window.qrTool.bootstrap()).appVersion)).toBe('7.4.0')
+  expect(await page.evaluate(async () => (await window.qrTool.bootstrap()).appVersion)).toBe('7.5.0')
 })
 
 test.afterAll(async () => {
   await electronApp?.close()
   await new Promise<void>((resolve) => server?.close(() => resolve()))
-  await rm(dataRoot, { recursive: true, force: true })
+  if (path.dirname(dataRoot) !== path.resolve(os.tmpdir()) || !path.basename(dataRoot).startsWith('qrtool-e2e-')) {
+    throw new Error('无效的临时数据目录')
+  }
+  await rm(dataRoot, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 })
 })
 
 test('renders the light four-workspace layout without fused surfaces', async () => {
@@ -372,15 +375,30 @@ test('renders the light four-workspace layout without fused surfaces', async () 
   expect(
     await headerButton.evaluate((element) => getComputedStyle(element).borderTopWidth)
   ).toBe('0px')
-  const restBackground = await headerButton.evaluate(
-    (element) => getComputedStyle(element).backgroundColor
-  )
+  // Wait for a stable native window and exercise the real hover, including
+  // the first compositor frame and titlebar update indicator.
+  await page.mouse.move(8, 8)
+  await expect(headerButton).toHaveCSS('background-color', 'rgba(255, 255, 255, 0.24)')
+  await headerButton.evaluate((element) => {
+    element.addEventListener('pointerenter', () => element.setAttribute('data-entered', ''), { once: true })
+  })
   await headerButton.hover()
-  await page.waitForTimeout(180)
-  const hoverBackground = await headerButton.evaluate(
-    (element) => getComputedStyle(element).backgroundColor
-  )
-  expect(hoverBackground).not.toBe(restBackground)
+  await expect(headerButton).toHaveAttribute('data-entered', '')
+  // A native cursor can leave the Electron window between compositor frames.
+  // Pin only the pseudo-class for the 120 ms transition after the real hit.
+  const cdp = await page.context().newCDPSession(page)
+  try {
+    await cdp.send('DOM.enable')
+    await cdp.send('CSS.enable')
+    const { root } = await cdp.send('DOM.getDocument')
+    const { nodeId } = await cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector: '.titlebar [data-entered]' })
+    await cdp.send('CSS.forcePseudoState', { nodeId, forcedPseudoClasses: ['hover'] })
+    await expect(headerButton).toHaveCSS('background-color', 'rgba(255, 255, 255, 0.68)')
+    await cdp.send('CSS.forcePseudoState', { nodeId, forcedPseudoClasses: [] })
+  } finally {
+    await cdp.detach()
+    await headerButton.evaluate((element) => element.removeAttribute('data-entered'))
+  }
   expect(
     await headerButton.evaluate((element) => getComputedStyle(element).borderTopWidth)
   ).toBe('0px')
@@ -408,15 +426,15 @@ test('shows GitHub release updates and handles the latest-version state', async 
     .locator('.settings-nav')
     .getByRole('tab', { name: /数据与关于/ })
     .click()
-  await expect(settingsDialog.getByText('发现新版本 v7.5.0')).toBeVisible()
+  await expect(settingsDialog.getByText('发现新版本 v7.6.0')).toBeVisible()
   await expect(
     settingsDialog.getByRole('button', { name: '查看 GitHub Release' })
   ).toBeEnabled()
-  await expect(settingsDialog.getByText('最新版本 v7.5.0')).toBeVisible()
+  await expect(settingsDialog.getByText('最新版本 v7.6.0')).toBeVisible()
   await page.waitForTimeout(320)
   await page.screenshot({ path: 'test-results/qrtool-light-update.png' })
 
-  mockReleaseTag = 'v7.4.0'
+  mockReleaseTag = 'v7.5.0'
   await settingsDialog.getByRole('button', { name: '检查更新' }).click()
   await expect(settingsDialog.getByText('已是最新版本', { exact: true })).toBeVisible()
   await expect(settingsButton.locator('.update-indicator')).not.toBeVisible()
@@ -514,11 +532,11 @@ test('rebuilds an image and shows it in the persistent preview dock', async () =
   await overrideOpenDialog(fixtureImage)
   await page.getByRole('button', { name: '选择二维码图片' }).click()
   await expect(page.getByText('重构完成', { exact: false })).toBeVisible()
-  await expect(page.getByText('wxp://f2f0lXAbpx9HDakSYhgZCO71HrkRlP7riDo7Qaf4ph0Bx2g')).toBeVisible()
+  await expect(page.getByText('wxp://example.invalid/ezqr-test-only')).toBeVisible()
   await expect(page.getByAltText('二维码重构预览')).toBeVisible()
   const rebuilt = path.join(outputRoot, 'qr-sample_rebuild.png')
   expect((await stat(rebuilt)).isFile()).toBe(true)
-  await decodeSavedPng(rebuilt, 'wxp://f2f0lXAbpx9HDakSYhgZCO71HrkRlP7riDo7Qaf4ph0Bx2g')
+  await decodeSavedPng(rebuilt, 'wxp://example.invalid/ezqr-test-only')
   expect(qrRequests.slice(previousRequests)).toEqual([])
 
   await page.getByRole('button', { name: '原始图片' }).click()
@@ -574,6 +592,10 @@ test('generates, saves, imports and reuses history from the modal', async () => 
   const generateItem = historyDialog
     .locator('.history-dialog-item')
     .filter({ hasText: '浅色液态玻璃二维码生成测试' })
+  await expect(generateItem.locator('.history-file-state')).toHaveText('已保存')
+  await rename(savedFile, path.join(outputRoot, 'moved-by-user.png'))
+  await generateItem.getByRole('button', { name: '打开文件' }).click()
+  await expect(generateItem.locator('.history-file-state')).toContainText('无法打开')
   await generateItem.getByRole('button', { name: '回填内容' }).click()
   await expect(historyDialog).not.toBeVisible()
   await expect(textArea).toHaveValue('浅色液态玻璃二维码生成测试')
@@ -594,7 +616,7 @@ test('opens Chinese settings and announcement overlays', async () => {
   await page.getByRole('button', { name: '开发公告' }).click()
   await expect(page.getByRole('dialog', { name: '开发公告' })).toBeVisible()
   await page.waitForTimeout(300)
-  await expect(page.getByText('v7.4.0', { exact: false }).first()).toBeVisible()
+  await expect(page.getByText('v7.5.0', { exact: false }).first()).toBeVisible()
   const announcementDialog = page.getByRole('dialog', { name: '开发公告' })
   const announcementClose = await expectModalCloseHitbox(announcementDialog)
   await expect(
@@ -879,6 +901,13 @@ test('imports more than 2000 characters and recovers from an over-capacity gener
   await page.getByRole('button', { name: '从文本文件读取' }).click()
   await expect(page.locator('textarea.content-input')).toHaveValue(digits)
   await generateAndSave(digits, 'imported-3000-digits.png')
+  const tooLong = path.join(dataRoot, 'limit.txt')
+  await writeFile(tooLong, 'x'.repeat(50_001), 'utf8')
+  await overrideOpenDialog(tooLong)
+  await page.getByRole('button', { name: '从文本文件读取' }).click()
+  await expect(page.getByRole('dialog', { name: '内容过长' })).toContainText('50001')
+  await page.keyboard.press('Escape')
+  await expect(page.locator('textarea.content-input')).toHaveValue(digits)
 
   await page.locator('textarea.content-input').fill('容量'.repeat(2500))
   await page.getByRole('button', { name: '生成二维码', exact: true }).click()
@@ -1057,11 +1086,14 @@ test('normalizes all image formats and variants and rebuilds them with both proc
   })
   const previousRequests = qrRequests.length
   try {
+    let sampleNumber = 0
     for (const file of ['base.png', 'sample.jpg', 'sample.bmp', 'animated.gif', 'sample.webp',
       'low-resolution.png', 'rotate-90.png', 'rotate-180.png', 'rotate-270.png',
       'inverted.png', 'transparent.png', 'offset.png']) {
       const saved = await chooseAndRebuild(path.join(decodeFixtures, file), decodeContent)
-      expect(path.basename(saved)).toBe(`${path.parse(file).name}_rebuild.png`)
+      const stem = path.parse(file).name
+      const number = stem === 'sample' ? sampleNumber++ : 0
+      expect(path.basename(saved)).toBe(`${stem}_rebuild${number ? '_' + number : ''}.png`)
     }
     const saved = await chooseAndRebuild(path.join(decodeFixtures, 'multiple.png'), decodeContent)
     await expect(page.locator('.status-pill.success')).toContainText('共检测到 4 个二维码')
@@ -1155,6 +1187,8 @@ test('rejects invalid and oversized images without history and retries the same 
   await overrideOpenDialog(oversized)
   await page.getByRole('button', { name: '选择二维码图片', exact: true }).click()
   await expect(page.locator('.status-pill.error')).toContainText('32 MiB')
+  await expect(page.getByRole('button', { name: '重试此图片' })).toHaveCount(0, { timeout: 1200 })
+  await expect(page.getByAltText('二维码重构预览')).toHaveCount(0)
   // QR limits must not restrict background selection.
   await overrideOpenDialog(path.join(decodeFixtures, 'too-wide.png'))
   await page.evaluate(() => window.qrTool.chooseBackgroundImage())
@@ -1563,4 +1597,185 @@ test('v7.4 rejects unsuitable images, retries, and fits the minimum window', asy
   } finally {
     await electronApp.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.setSize(1320, 900))
   }
+})
+
+test('v7.5 marks previous output when input changes and blocks modal shortcuts', async () => {
+  await page.getByRole('tab', { name: '文本生成' }).click()
+  const input = page.locator('.content-input')
+  await input.fill('first snapshot')
+  await page.getByRole('button', { name: '生成二维码', exact: true }).click()
+  await expect(page.locator('.status-text')).toContainText('生成成功')
+  await input.fill('second snapshot')
+  await expect(page.locator('.stale-hint')).toContainText('上次生成', { timeout: 1200 })
+  await page.getByRole('button', { name: '下载上次结果' }).click()
+  await expect(page.getByRole('dialog', { name: '保存上次生成的二维码？' })).toBeVisible()
+  await page.keyboard.press('Escape')
+  await page.getByRole('button', { name: '软件设置' }).click()
+  await page.keyboard.press('Control+1')
+  await expect(page.getByRole('tab', { name: '文本生成' })).toHaveAttribute('aria-selected', 'true')
+  await page.keyboard.press('Escape')
+  expect(await input.inputValue()).toBe('second snapshot')
+})
+
+test('v7.5 a selected code is pinned across a changed file and retry', async () => {
+  const source = path.join(dataRoot, 'target-change.png')
+  const original = await readFile(path.join(decodeFixtures, 'multiple.png'))
+  await writeFile(source, original)
+  await page.evaluate(() => window.qrTool.updateSettings({
+    qr: { engine: 'local', size: 512, errorCorrection: 'M', border: 4 }, appearance: { style: 'glass' }
+  }))
+  await page.getByRole('tab', { name: '图片重构' }).click()
+  await page.getByRole('combobox', { name: '输出格式', exact: true }).selectOption('png')
+  await chooseAndRebuild(source, decodeContent)
+  const before = await page.evaluate(() => window.qrTool.getHistory())
+  // Preserve all four decodable codes and the ordering, but change the input.
+  const changed = PNG.sync.read(original)
+  changed.data[0] = 0
+  await writeFile(source, PNG.sync.write(changed))
+  await page.getByRole('combobox', { name: '重构目标' }).selectOption('1')
+  await expect(page.locator('.status-pill.error')).toContainText('变化', { timeout: 2500 })
+  expect(await page.evaluate(() => window.qrTool.getHistory())).toEqual(before)
+  await writeFile(source, original)
+  await page.getByRole('button', { name: '重试此图片' }).click()
+  await expect(page.locator('.status-pill.success')).toContainText('第 2 个')
+  await expect(page.locator('.decode-output')).toHaveText('second QR')
+  await decodeSavedPng((await page.evaluate(() => window.qrTool.getHistory()))[0]!.savedPath, 'second QR')
+})
+
+test('v7.5 real mini program image stays local, preserves artwork and offers both shapes', async () => {
+  const file = process.env.QRTOOL_MINI_CODE_JPG
+  test.skip(!file, 'Set QRTOOL_MINI_CODE_JPG to a private test image outside the repository')
+  test.setTimeout(100_000)
+  const attempts = qrRequests.length
+  const before = await page.evaluate(() => window.qrTool.getHistory())
+  await page.evaluate(() => window.qrTool.updateSettings({
+    qr: { engine: 'caoliao', size: 1024, border: 2, errorCorrection: 'M' },
+    appearance: { style: 'glass', tone: 'light' }
+  }))
+  await electronApp.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.setSize(1120, 780))
+  await setMainNetworkBlocked(true)
+  try {
+    await page.getByRole('tab', { name: '二维码解析', exact: true }).click()
+    await overrideOpenDialog(file!)
+    await page.getByRole('button', { name: '选择二维码图片', exact: true }).click()
+    await expect(page.locator('.decode-task .mini-summary')).toContainText('1280 × 1280')
+    expect(await page.evaluate(() => window.qrTool.getHistory())).toEqual(before)
+    await page.getByRole('button', { name: '重构圆形码' }).click()
+    await expect(page.locator('.status-pill.success')).toContainText('小程序码重构完成')
+    const preview = page.getByAltText('二维码重构预览')
+    await preview.evaluate((element) => (element as HTMLImageElement).decode())
+    await expect(page.locator('.toast')).toHaveCount(0)
+    await page.screenshot({ path: 'test-results/v75-mini-glass.png' })
+    const first = (await page.evaluate(() => window.qrTool.getHistory()))[0]!
+    expect(first.type).toBe('rebuild')
+    expect(first.content).toBe('微信小程序码 · 几何重构')
+    const squareButton = page.getByRole('button', { name: '方形码', exact: true })
+    await squareButton.click()
+    const modal = page.getByRole('dialog', { name: '生成方形码' })
+    const input = modal.getByRole('textbox')
+    for (const invalid of ['pages/home/index', 'https:example.org', 'https://name:password@example.org', 'javascript:void(0)']) {
+      await input.fill(invalid)
+      await modal.getByRole('button', { name: '生成方形码' }).click()
+      await expect(modal.locator('.link-error')).toContainText('有效')
+    }
+    const link = 'https://example.com/test-only?q=abc&v=2'
+    await input.fill(link)
+    for (const format of ['png', 'transparent-png', 'svg']) {
+      await modal.getByRole('combobox').selectOption(format)
+      await modal.getByRole('button', { name: '生成方形码' }).click()
+      const img = modal.getByAltText('方形码预览')
+      await expect(img).toBeVisible()
+      if (format === 'png') {
+        await img.evaluate((element) => (element as HTMLImageElement).decode())
+        await page.screenshot({ path: 'test-results/v75-mini-square.png' })
+      }
+      const out = path.join(outputRoot, 'square-' + format + (format === 'svg' ? '.svg' : '.png'))
+      await overrideSaveDialog(out)
+      await modal.getByRole('button', { name: '保存方形码' }).click()
+      await expect(modal.getByRole('status')).toContainText('已保存到')
+      if (format === 'svg') expect((await readSvgPreview(img, link)).text).toBe(await readFile(out, 'utf8'))
+      else if (format === 'transparent-png') expectTransparentQr(PNG.sync.read(await readFile(out)), link)
+      else await decodeSavedPng(out, link)
+    }
+    await modal.getByRole('button', { name: '返回圆形码' }).click()
+    await expect(page.locator('.preview-details code')).toHaveText(first.savedPath)
+    await page.evaluate(() => window.qrTool.updateSettings({ appearance: { tone: 'dark' } }))
+    for (const format of ['transparent-png', 'svg']) {
+      const previous = await preview.getAttribute('src')
+      await page.getByRole('combobox', { name: '输出格式' }).selectOption(format)
+      await page.getByRole('button', { name: '按当前格式重构' }).click()
+      await expect(page.locator('.status-pill.success')).toContainText('小程序码重构完成')
+      await expect(preview).not.toHaveAttribute('src', previous!)
+      const target = (await page.evaluate(() => window.qrTool.getHistory()))[0]!.savedPath
+      if (format === 'svg') {
+        expect((await readFile(target, 'utf8')).match(/<image /g)).toHaveLength(2)
+        const art = await preview.evaluate(async (node) => {
+          const image = node as HTMLImageElement
+          await image.decode()
+          const canvas = document.createElement('canvas')
+          canvas.width = canvas.height = 1024
+          const context = canvas.getContext('2d')!
+          const url = URL.createObjectURL(await (await fetch(image.currentSrc)).blob())
+          try {
+            const vector = new Image()
+            vector.src = url
+            await vector.decode()
+            context.drawImage(vector, 0, 0)
+            return [[0, 0], [512, 512], [820, 820]].map(([x, y]) => context.getImageData(x!, y!, 1, 1).data[3])
+          } finally {
+            URL.revokeObjectURL(url)
+          }
+        })
+        expect(art).toEqual([0, 255, 255])
+      } else {
+        expect(PNG.sync.read(await readFile(target)).data[3]).toBe(0)
+      }
+    }
+    await expect(page.locator('.toast')).toHaveCount(0)
+    await page.screenshot({ path: 'test-results/v75-mini-dark.png' })
+    await page.getByRole('combobox', { name: '输出格式' }).selectOption('png')
+    await page.getByRole('button', { name: '选择二维码图片', exact: true }).click()
+    await expect(page.locator('.status-pill.success')).toContainText('小程序码重构完成')
+    const again = (await page.evaluate(() => window.qrTool.getHistory()))[0]!
+    expect(again.savedPath).not.toBe(first.savedPath)
+    expect((await readFile(again.savedPath)).equals(await readFile(first.savedPath))).toBe(true)
+    expect(qrRequests.length).toBe(attempts)
+    expect((await mainNetworkAttempts()).filter((url) => /read-qr-code|create-qr-code/.test(url))).toEqual([])
+    expect(rendererErrors).toEqual([])
+  } finally {
+    await setMainNetworkBlocked(false)
+    await page.evaluate(() => window.qrTool.updateSettings({ qr: { engine: 'local' }, appearance: { style: 'liquid' } }))
+  }
+})
+
+test('v7.5 unknown images default to cancel and overwrite remains a one-time choice', async () => {
+  const previousRequests = qrRequests.length
+  const source = path.join(dataRoot, 'confirmed.png')
+  const target = path.join(outputRoot, 'confirmed_rebuild.png')
+  await writeFile(source, await readFile(path.join(decodeFixtures, 'base.png')))
+  await writeFile(target, 'existing')
+  await page.evaluate(() => window.qrTool.updateSettings({
+    qr: { engine: 'caoliao', size: 512, errorCorrection: 'M', border: 4 }, appearance: { style: 'glass' }
+  }))
+  await electronApp.evaluate(({ dialog }) => {
+    const state = globalThis as typeof globalThis & { promptLog?: Array<[number | undefined, string | undefined]> }
+    state.promptLog = []
+    dialog.showMessageBox = (async (_window, options: Electron.MessageBoxOptions) => {
+      state.promptLog!.push([options.defaultId, options.buttons?.[1]])
+      return { response: state.promptLog!.length === 1 ? 0 : 1, checkboxChecked: false }
+    }) as typeof dialog.showMessageBox
+  })
+  await page.getByRole('tab', { name: '图片重构' }).click()
+  await overrideOpenDialog(path.join(decodeFixtures, 'no-qr.png'))
+  await page.getByRole('button', { name: '选择二维码图片', exact: true }).click()
+  await expect(page.locator('.status-pill.error')).toContainText('取消上传')
+  expect(qrRequests).toHaveLength(previousRequests)
+  await page.evaluate(() => window.qrTool.updateSettings({ qr: { engine: 'local' } }))
+  const overwrite = page.getByRole('checkbox', { name: '本次覆盖同名' })
+  await overwrite.check()
+  expect(await chooseAndRebuild(source, decodeContent)).toBe(target)
+  await expect(overwrite).not.toBeChecked()
+  expect(await chooseAndRebuild(source, decodeContent)).toBe(path.join(outputRoot, 'confirmed_rebuild_1.png'))
+  expect(await electronApp.evaluate(() => (globalThis as typeof globalThis & { promptLog?: unknown }).promptLog))
+    .toEqual([[0, '仍上传草料'], [0, '替换']])
 })

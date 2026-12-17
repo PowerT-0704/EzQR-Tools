@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Plasma } from '@cruxgarden/plasma-ui'
+import { Plasma } from '../components/GlassControls'
 import { QR_FORMATS } from '../../../shared/qr-formats'
 import type { useImageConversion } from '../lib/use-image-conversion'
 
@@ -69,14 +69,25 @@ export function ConversionPreview({ source, result, savedPath, busy, save }: Con
       {source && result && (
         <div className="preview-selector" role="group" aria-label="转换预览图片">
           <span className="preview-selector-thumb" style={{ '--preview-index': showOriginal ? 1 : 0 } as React.CSSProperties} aria-hidden="true" />
-          <button type="button" className={showOriginal ? '' : 'active'} onClick={() => setShowOriginal(false)}>转换结果</button>
-          <button type="button" className={showOriginal ? 'active' : ''} onClick={() => setShowOriginal(true)}>原始图片</button>
+          <button type="button" className={showOriginal ? '' : 'active'} aria-pressed={!showOriginal} onClick={() => setShowOriginal(false)}>转换结果</button>
+          <button type="button" className={showOriginal ? 'active' : ''} aria-pressed={showOriginal} onClick={() => setShowOriginal(true)}>原始图片</button>
         </div>
       )}
       <div className={'preview-canvas' + (previewUrl && !failed ? ' has-image alpha-preview' : '')}>
         {previewUrl && !failed
           ? <img src={previewUrl} alt={result && !showOriginal ? '转换结果预览' : '待转换的原图'} onError={() => setFailed(true)} />
-          : <div className="preview-empty"><strong>{failed ? '图片无法预览' : '等待选择 PNG'}</strong></div>}
+          : (
+            <div className="preview-empty">
+              <span className="preview-empty-mark" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor"
+                  strokeWidth="1.5" strokeLinejoin="round" strokeLinecap="round">
+                  <path d="M3 8 12 3l9 5-9 5zM3 12l9 5 9-5M3 16l9 5 9-5" />
+                </svg>
+              </span>
+              <strong>{failed ? '图片无法预览' : '等待选择 PNG'}</strong>
+              <p>棋盘格表示透明区域，不会写入导出图片。</p>
+            </div>
+          )}
       </div>
       <div className="preview-details">
         <span>{savedPath && !showOriginal ? '已保存到' : '原始路径'}</span>

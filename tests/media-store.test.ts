@@ -15,6 +15,7 @@ it('retains current previews while evicting unused media within the existing lim
   expect(store.get(token(source))?.filePath).toBe('source.png')
   expect(disposable.filter((url) => store.get(token(url)))).toHaveLength(37)
   const replacement = store.addBuffer(Buffer.from('new'), 'image/png', 'generated')
+  expect(store.get(token(generated))).toBeNull()
   for (let index = 0; index < 40; index += 1) store.addBuffer(Buffer.from('temporary'))
   expect(store.get(token(generated))).toBeNull()
   expect(await (await store.resolve(token(replacement)))?.text()).toBe('new')

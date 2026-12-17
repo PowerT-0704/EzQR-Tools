@@ -23,7 +23,6 @@ import {
 import { IPC } from '../shared/channels'
 import { QR_FORMATS } from '../shared/qr-formats'
 import type {
-  ApiConfig,
   ApiStatus,
   AppSettingsView,
   BootstrapData,
@@ -37,13 +36,14 @@ import type {
   GenerateResult,
   HistoryRecord,
   MediaSelection,
+  MiniLinkRequest,
   OperationProgress,
   QrExportFormat,
-  QrSettings,
   RebuildRequest,
   RebuildResult,
   SaveQrRequest,
   SaveQrResult,
+  ScanTarget,
   SettingsPatch,
   TextImportResult,
   UpdateInfo,
@@ -56,23 +56,22 @@ import { AppError, messageFromError } from './services/errors'
 import { validateExternalUrl } from './services/external-links'
 import { HistoryStore } from './services/history-store'
 import { MediaStore, type PreviewSlot } from './services/media-store'
-import { LocalQrEngine } from './services/local-qr-engine'
-import { LocalDecodeEngine } from './services/local-decode-engine'
-import { validateQrSource } from './services/image-input'
-import { convertPng } from './services/image-conversion'
-import type { QrCodeEngine } from './services/qr-code-engine'
+import { MiniLinkStore, prepareSquare, type SquareIntent } from './services/mini-links'
+import { runImageJob, stopImageWorker } from './services/image-queue'
+import { validateNormalizedPng, validateQrSource } from './services/image-input'
 import { validateExportFormat, validateQrSettings } from './services/qr-code-engine'
 import {
   buildRebuildPath,
+  saveRebuildFile,
   customOutputDirectory,
   defaultDownloadDirectory,
   saveQrFile
 } from './services/qr-output'
-import { extractText } from './services/text-import'
+import { importTextFile } from './services/text-import'
 import { checkForLatestRelease } from './services/update-service'
 
 const moduleDirectory = dirname(fileURLToPath(import.meta.url))
-const isDevelopment = Boolean(process.env.ELECTRON_RENDERER_URL)
+const developmentUrl = app.isPackaged ? undefined : process.env.ELECTRON_RENDERER_URL
 
 if (process.env.QRTOOL_USER_DATA_DIR) {
   app.setPath('userData', resolve(process.env.QRTOOL_USER_DATA_DIR))
@@ -94,6 +93,7 @@ protocol.registerSchemesAsPrivileged([
 let mainWindow: BrowserWindow | null = null
 let configStore: ConfigStore
 let historyStore: HistoryStore
+let miniLinkStore: MiniLinkStore
 let announcementStore: AnnouncementStore
 const mediaStore = new MediaStore()
 let busyRebuild = false
@@ -107,12 +107,17 @@ interface ExportArtifact {
   bytes: Buffer
   format: QrExportFormat
 }
+let lastSquare: (ExportArtifact & { square: SquareIntent }) | null = null
 let lastGenerated: ExportArtifact | null = null
 let conversionSource: ConversionSource | null = null
 let lastConverted: (ExportArtifact & { sourcePath: string }) | null = null
 let lastGeneratedSavedPath: string | null = null
 let lastRebuiltPath: string | null = null
 let apiStatus: ApiStatus = { ok: null, message: '草料解析：未检测', checkedAt: null }
+
+function validateOnlinePng(bytes: Uint8Array): Promise<void> {
+  return runImageJob('validatePng', { bytes })
+}
 
 function resourcesDirectory(): string {
   return app.isPackaged
@@ -124,10 +129,6 @@ async function exists(filePath: string): Promise<boolean> {
   return access(filePath)
     .then(() => true)
     .catch(() => false)
-}
-
-function processingEngine(qr: QrSettings, api: ApiConfig): QrCodeEngine {
-  return qr.engine === 'local' ? new LocalQrEngine() : new CaoliaoQrEngine(api)
 }
 
 function rendererWindow(): BrowserWindow {
@@ -152,17 +153,14 @@ function notifyHistory(): void {
   send(IPC.historyChanged, historyStore.get())
 }
 
-function backgroundImageUrl(): string {
-  const imagePath = configStore.get().appearance.backgroundImage
-  return imagePath ? mediaStore.addFile(imagePath, 'background') : ''
-}
+let background: { path: string; url: string } | undefined
 
 function settingsView(): AppSettingsView {
-  return configStore.settingsView(backgroundImageUrl())
-}
-
-function notifySettings(): void {
-  send(IPC.settingsChanged, settingsView())
+  const path = configStore.get().appearance.backgroundImage
+  if (!background || background.path !== path) {
+    background = { path, url: path ? mediaStore.addFile(path, 'background') : '' }
+  }
+  return configStore.settingsView(background.url)
 }
 
 function windowState(): WindowState {
@@ -223,7 +221,8 @@ async function convertImage(request: ConversionRequest): Promise<ConversionResul
         throw new AppError('IMAGE_TOO_LARGE', '二维码源图片最多 32 MiB，请裁剪或缩小后重试')
       }
     }
-    const result = convertPng(bytes, request.mode)
+    const converted = await runImageJob('convert', { bytes, mode: request.mode })
+    const result = { ...converted, bytes: Buffer.from(converted.bytes) }
     const resultId = randomUUID()
     lastConverted = { ...result, id: resultId, sourcePath: source.path }
     return {
@@ -244,14 +243,15 @@ async function decode(request: DecodeRequest): Promise<DecodeResult> {
   }
   busyDecode = true
   try {
-    const source = await prepareImage(request.path, true, 'decode-source')
+    // A temporary import inside the square dialog must not evict the decode page's source.
+    const source = await prepareImage(request.path, true, request.forSquare === true ? undefined : 'decode-source')
     sendProgress(request.operationId, 'decode', '正在本地解析二维码…')
     // This path deliberately has no engine settings, encoder, output or history calls.
-    const contents = await new LocalDecodeEngine().decode({ bytes: request.normalizedPng, name: source.name })
-    if (!contents.length) {
-      throw new AppError('QR_NOT_FOUND', '未识别到二维码，请确认图片中包含完整清晰的二维码')
-    }
-    return { contents, sourcePath: source.path, sourcePreviewUrl: source.previewUrl }
+    validateNormalizedPng(request.normalizedPng)
+    const { width, height, targets, fingerprint } = await runImageJob('scan', { bytes: request.normalizedPng },
+      (message) => sendProgress(request.operationId, 'decode', message))
+    const contents = targets.flatMap((entry) => entry.kind === 'qr' ? [entry.text] : [])
+    return { contents, width, height, targets, fingerprint, sourcePath: source.path, sourcePreviewUrl: source.previewUrl }
   } finally {
     busyDecode = false
   }
@@ -273,53 +273,92 @@ async function rebuild(request: RebuildRequest): Promise<RebuildResult> {
     sendProgress(request.operationId, 'rebuild', '准备解析图片…')
     const config = configStore.get()
     const qr = validateQrSettings(request.qr === undefined ? config.qr : request.qr)
-    const format = validateExportFormat(request.format, qr.engine)
-    const engine = processingEngine(qr, config.api)
+    const format = validateExportFormat(request.format, 'local')
     const source = await prepareImage(request.path, true, 'rebuild-source')
-    sendProgress(request.operationId, 'rebuild', qr.engine === 'local' ? '正在本地解析二维码…' : '正在上传并解析二维码…')
-    let sourceBytes: Uint8Array
-    if (qr.engine === 'local') {
-      if (!request.normalizedPng) throw new AppError('INVALID_IMAGE', '缺少本地解析所需的 PNG 数据，请重新选择图片')
-      sourceBytes = request.normalizedPng
+    const selection = request.target
+    if (selection?.localOnly || selection?.expected?.kind === 'mini') qr.engine = 'local'
+    if (selection && (!Number.isSafeInteger(selection.index) || selection.index < 0 || !selection.fingerprint)) {
+      throw new AppError('INVALID_REQUEST', '请选择有效的重构目标')
+    }
+    validateNormalizedPng(request.normalizedPng)
+    const progress = (message: string): void => sendProgress(request.operationId, 'rebuild', message)
+    progress('正在本地识别码型…')
+    const scan = await runImageJob('scan', {
+      bytes: request.normalizedPng,
+      rebuild: { qr, format, targetIndex: selection?.index, fingerprint: selection?.fingerprint }
+    }, progress)
+    const checkTarget = (entry: ScanTarget | undefined): void => {
+      if (!selection) return
+      const expected = selection.expected
+      if (!entry || !expected || entry.kind !== expected.kind ||
+          (entry.kind === 'qr' && expected.kind === 'qr' && entry.text !== expected.text) ||
+          (entry.kind === 'mini' && expected.kind === 'mini' && expected.payload?.status === 'verified' &&
+            (entry.payload?.status !== 'verified' || entry.payload.text !== expected.payload.text))) {
+        throw new AppError('TARGET_CHANGED', '识别结果已变化，请重新选择重构目标')
+      }
+    }
+    let targets: ScanTarget[] = scan.targets
+    let bytes: Buffer
+    if (scan.online) {
+      validateExportFormat(format, qr.engine)
+      if (request.normalizedPng.length > MAX_QR_SOURCE_BYTES) {
+        throw new AppError('IMAGE_TOO_LARGE', '在线处理图片最多 32 MiB，请改用本地处理')
+      }
+      if (scan.unrecognized) {
+        const choice = await dialog.showMessageBox(rendererWindow(), {
+          type: 'question', title: '未识别到标准二维码', buttons: ['取消', '仍上传草料'],
+          defaultId: 0, cancelId: 0, message: '图片无法在本地确认码型，是否将整张图片上传草料？',
+          detail: '若图片中包含微信小程序码或敏感内容，请取消并换用清晰原图。'
+        })
+        if (choice.response !== 1) throw new AppError('QR_NOT_FOUND', '未识别到二维码，已取消上传')
+      }
+      progress('正在通过草料解析二维码…')
+      const engine = new CaoliaoQrEngine(config.api, validateOnlinePng)
+      const texts = await engine.decode({ bytes: request.normalizedPng, name: 'snapshot.png' })
+      if (!texts.length) throw new AppError('QR_NOT_FOUND', '未识别到二维码，请确认图片中包含完整清晰的二维码')
+      targets = texts.map((text) => ({ kind: 'qr', text }))
+      checkTarget(targets[scan.index])
+      const text = texts[scan.index]
+      if (text === undefined) throw new AppError('TARGET_CHANGED', '请选择有效的重构目标')
+      if (text.length > UI_TEXT_LIMIT) throw new AppError('CONTENT_TOO_LONG', '解析内容超过界面字符上限')
+      progress('解析成功，正在通过草料生成高清二维码…')
+      bytes = await engine.encode(text, qr, format)
     } else {
-      try {
-        sourceBytes = await readFile(source.path)
-      } catch (error) {
-        throw new AppError('IMAGE_READ', `无法读取图片文件：${messageFromError(error)}`)
-      }
-      if (sourceBytes.byteLength > MAX_QR_SOURCE_BYTES) {
-        throw new AppError('IMAGE_TOO_LARGE', '二维码源图片最多 32 MiB，请裁剪或缩小后重试')
-      }
+      checkTarget(targets[scan.index])
+      if (!scan.bytes) throw new AppError('LOCAL_ENCODE_FAILED', '无法重构当前图片，请重试')
+      bytes = Buffer.from(scan.bytes)
     }
-    const contents = await engine.decode({ bytes: sourceBytes, name: source.name })
-    if (!contents.length) {
-      throw new AppError('QR_NOT_FOUND', '未识别到二维码，请确认图片中包含完整清晰的二维码')
-    }
-    const content = contents[0] ?? ''
-    if (content.length > UI_TEXT_LIMIT) {
-      throw new AppError('CONTENT_TOO_LONG', `内容超过 ${UI_TEXT_LIMIT} 字符上限，请缩短后重试`)
-    }
-    sendProgress(
-      request.operationId,
-      'rebuild',
-      qr.engine === 'local' ? '解析成功，正在本地生成高清二维码…' : '解析成功，正在通过草料生成高清二维码…'
-    )
-    const bytes = await engine.encode(content, qr, format)
+    const selected = targets[scan.index]!
+    const content = selected.kind === 'qr' ? selected.text : ''
+    const contents = targets.flatMap((item) => item.kind === 'qr' ? [item.text] : [])
     let target: string
     try {
-      target = await buildRebuildPath(source.path, config, format)
-      await saveQrFile(target, bytes, format)
+      let overwrite = false
+      if (request.overwrite === true) {
+        const destination = await buildRebuildPath(source.path, config, format, true)
+        if (await exists(destination)) {
+          const choice = await dialog.showMessageBox(rendererWindow(), {
+            type: 'warning', buttons: ['另存并编号', '替换'], defaultId: 0, cancelId: 0,
+            message: '同名重构文件已存在，是否替换？', detail: destination
+          })
+          overwrite = choice.response === 1
+        }
+      }
+      target = await saveRebuildFile(source.path, config, bytes, format, overwrite)
     } catch (error) {
       throw new AppError('SAVE_FAILED', `二维码已解析，但保存失败，请检查保存位置后重试：${messageFromError(error)}`)
     }
     lastRebuiltPath = target
-    await historyStore.add('rebuild', content, target)
-    notifyHistory()
-    sendProgress(request.operationId, 'rebuild', '重构完成')
+    let warning: string | undefined
+    try {
+      await historyStore.add('rebuild', selected.kind === 'mini' ? '微信小程序码 · 几何重构' : content, target)
+      notifyHistory()
+    } catch {
+      warning = '文件已保存，历史记录写入失败，请检查数据目录权限'
+    }
     return {
-      format,
-      contents,
-      content,
+      fingerprint: scan.fingerprint, width: scan.width, height: scan.height, targets, targetIndex: scan.index,
+      engine: scan.online ? 'caoliao' : 'local', warning, format, contents, content,
       sourcePath: source.path,
       savedPath: target,
       sourcePreviewUrl: source.previewUrl,
@@ -349,24 +388,39 @@ async function generate(request: GenerateRequest): Promise<GenerateResult> {
   try {
     const config = configStore.get()
     const qr = validateQrSettings(request.qr === undefined ? config.qr : request.qr)
+    const square = prepareSquare(request)
+    if (square) qr.engine = 'local'
     const format = validateExportFormat(request.format, qr.engine)
-    const engine = processingEngine(qr, config.api)
     sendProgress(
       request.operationId,
       'generate',
       qr.engine === 'local' ? '正在本地生成二维码…' : '正在通过草料生成二维码…'
     )
-    const bytes = await engine.encode(content, qr, format)
-    const record = await historyStore.add('generate', content)
-    lastGenerated = { id: record.id, bytes, format }
-    lastGeneratedSavedPath = null
-    notifyHistory()
+    const bytes = qr.engine === 'local'
+      ? Buffer.from(await runImageJob('encode', { content, qr, format, verify: Boolean(square) }))
+      : await new CaoliaoQrEngine(config.api, validateOnlinePng).encode(content, qr, format)
+    let recordId: string
+    let warning: string | undefined
+    try {
+      const historyContent = square && (square.target === null || square.target === 'self')
+        ? '微信小程序码 · 本地方形码' : content
+      recordId = (await historyStore.add('generate', historyContent)).id
+      notifyHistory()
+    } catch {
+      recordId = randomUUID()
+      warning = '已生成，可下载。历史记录写入失败，请检查数据目录权限'
+    }
+    if (square) lastSquare = { id: recordId, bytes, format, square }
+    else {
+      lastGenerated = { id: recordId, bytes, format }
+      lastGeneratedSavedPath = null
+    }
     sendProgress(request.operationId, 'generate', '生成完成')
     return {
       format,
       info: `${qr.engine === 'local' ? '本地生成' : '草料在线生成'} · 内容长度 ${content.length} 字符 · 图片大小 ${(bytes.byteLength / 1024).toFixed(1)} KB`,
-      previewUrl: mediaStore.addBuffer(bytes, QR_FORMATS[format].mime, 'generated'),
-      recordId: record.id
+      previewUrl: mediaStore.addBuffer(bytes, QR_FORMATS[format].mime, square ? 'square' : 'generated'),
+      recordId, warning
     }
   } finally {
     busyGenerate = false
@@ -375,12 +429,12 @@ async function generate(request: GenerateRequest): Promise<GenerateResult> {
 
 async function saveQr(request: SaveQrRequest): Promise<SaveQrResult | null> {
   if (!request || typeof request.operationId !== 'string' || !request.operationId.trim() ||
-      typeof request.resultId !== 'string' || (request.kind !== 'generated' && request.kind !== 'converted')) {
+      typeof request.resultId !== 'string' || (request.kind !== 'generated' && request.kind !== 'converted' && request.kind !== 'square')) {
     throw new AppError('INVALID_REQUEST', '保存请求无效')
   }
   if (busySave) throw new AppError('BUSY', '已有保存任务正在进行')
   const converted = request.kind === 'converted' ? lastConverted : null
-  const artifact = request.kind === 'generated' ? lastGenerated : converted
+  const artifact = request.kind === 'generated' ? lastGenerated : request.kind === 'square' ? lastSquare : converted
   if (!artifact || artifact.id !== request.resultId) {
     throw new AppError('NO_QR', '当前结果已失效，请重新处理后保存')
   }
@@ -390,7 +444,7 @@ async function saveQr(request: SaveQrRequest): Promise<SaveQrResult | null> {
     const format = QR_FORMATS[artifact.format]
     const defaultDirectory = await defaultDownloadDirectory(config, converted?.sourcePath ?? lastGeneratedSavedPath)
     const suffix = artifact.format === 'transparent-png' ? '_transparent' : '_vector'
-    const name = converted ? parse(converted.sourcePath).name + suffix : 'QRCode'
+    const name = converted ? parse(converted.sourcePath).name + suffix : request.kind === 'square' ? 'MiniProgram-Link' : 'QRCode'
     const result = await dialog.showSaveDialog(rendererWindow(), {
       title: converted ? '保存转换结果' : '保存二维码',
       defaultPath: join(defaultDirectory, name + '.' + format.extension),
@@ -398,11 +452,15 @@ async function saveQr(request: SaveQrRequest): Promise<SaveQrResult | null> {
     })
     if (result.canceled || !result.filePath) return null
     sendProgress(request.operationId, 'save', '正在保存二维码…')
-    const savedPath = await saveQrFile(result.filePath, artifact.bytes, artifact.format, converted?.sourcePath)
-    if (request.kind === 'generated') {
+    const savedPath = await saveQrFile(result.filePath, artifact.bytes, artifact.format, converted?.sourcePath, Boolean(extname(result.filePath)))
+    if (request.kind !== 'converted') {
       if (lastGenerated?.id === artifact.id) lastGeneratedSavedPath = savedPath
-      await historyStore.updateSavedPath(artifact.id, savedPath)
-      notifyHistory()
+      try {
+        await historyStore.updateSavedPath(artifact.id, savedPath)
+        notifyHistory()
+      } catch {
+        return { savedPath, warning: '文件已保存，历史路径更新失败' }
+      }
     }
     return { savedPath }
   } finally {
@@ -442,36 +500,7 @@ async function importTextWithLimits(): Promise<TextImportResult | null> {
     ]
   })
   if (result.canceled || !result.filePaths[0]) return null
-  const extracted = await extractText(result.filePaths[0])
-  if (!extracted.ok) {
-    return {
-      ok: false,
-      tooLong: false,
-      chars: 0,
-      name: extracted.name,
-      text: '',
-      message: extracted.message
-    }
-  }
-  const chars = extracted.text.length
-  if (chars > UI_TEXT_LIMIT) {
-    return {
-      ok: false,
-      tooLong: false,
-      chars,
-      name: extracted.name,
-      text: '',
-      message: `内容过长（${chars} 字符，超过界面 ${UI_TEXT_LIMIT} 字符上限），请精简后重试`
-    }
-  }
-  return {
-    ok: true,
-    tooLong: false,
-    chars,
-    name: extracted.name,
-    text: extracted.text,
-    message: ''
-  }
+  return importTextFile(result.filePaths[0])
 }
 
 async function updateSettings(patch: SettingsPatch): Promise<AppSettingsView> {
@@ -498,6 +527,9 @@ async function updateSettings(patch: SettingsPatch): Promise<AppSettingsView> {
       config.historyLimit = Number(patch.historyLimit)
     }
     if (patch.appearance) {
+      if (patch.appearance.style !== undefined) config.appearance.style = patch.appearance.style
+      if (patch.appearance.tone !== undefined) config.appearance.tone = patch.appearance.tone
+      if (patch.appearance.backgroundImage !== undefined) background = undefined
       if (patch.appearance.palette !== undefined) {
         config.appearance.palette = patch.appearance.palette
       }
@@ -514,13 +546,31 @@ async function updateSettings(patch: SettingsPatch): Promise<AppSettingsView> {
     }
   })
   const updated = configStore.get()
-  historyStore.setLimit(updated.historyLimit)
-  await historyStore.save()
-  notifyHistory()
+  if (patch.historyLimit !== undefined) {
+    await historyStore.setLimit(updated.historyLimit)
+    notifyHistory()
+  }
   const view = settingsView()
-  notifySettings()
+  send(IPC.settingsChanged, view)
   return view
 }
+
+// Electron strips custom fields when crossing invoke's rejection boundary.
+async function operation<T>(promise: Promise<T>) {
+  try {
+    return await promise
+  } catch (error) {
+    return { operationError: error instanceof AppError
+      ? error.toPayload()
+      : { code: 'OPERATION_FAILED', message: messageFromError(error) } }
+  }
+}
+
+let closeRequested = false
+let allowClose = false
+let restartRequested = false
+let pendingMigration: (() => Promise<string>) | undefined
+let closeTimer: NodeJS.Timeout | undefined
 
 function registerIpc(): void {
   ipcMain.handle(IPC.bootstrap, async (): Promise<BootstrapData> => ({
@@ -530,7 +580,7 @@ function registerIpc(): void {
     settings: settingsView(),
     history: historyStore.get(),
     announcementMarkdown: await announcementStore.read(),
-    warnings: [...configStore.warnings]
+    warnings: [...configStore.warnings, ...historyStore.warnings]
   }))
 
   ipcMain.handle(IPC.chooseImage, async (): Promise<MediaSelection | null> => {
@@ -549,9 +599,13 @@ function registerIpc(): void {
   ipcMain.handle(IPC.prepareDroppedImage, (_event, filePath: unknown) =>
     prepareImage(String(filePath ?? ''))
   )
-  ipcMain.handle(IPC.rebuild, (_event, request: RebuildRequest) => rebuild(request))
-  ipcMain.handle(IPC.decode, (_event, request: DecodeRequest) => decode(request))
-  ipcMain.handle(IPC.generate, (_event, request: GenerateRequest) => generate(request))
+  ipcMain.handle(IPC.rebuild, (_event, request: RebuildRequest) => operation(rebuild(request)))
+  ipcMain.handle(IPC.decode, (_event, request: DecodeRequest) => operation(decode(request)))
+  ipcMain.handle(IPC.generate, (_event, request: GenerateRequest) => operation(generate(request)))
+  ipcMain.handle(IPC.miniLink, (_event, request: MiniLinkRequest) => {
+    if (closeRequested) throw new AppError('BUSY', '窗口正在关闭，请稍后重试')
+    return operation(miniLinkStore.run(request, lastSquare))
+  })
   ipcMain.handle(IPC.chooseConversionImage, async (): Promise<ConversionSource | null> => {
     const result = await dialog.showOpenDialog(rendererWindow(), {
       title: '选择要转换的 PNG',
@@ -561,8 +615,8 @@ function registerIpc(): void {
     return result.canceled || !result.filePaths[0] ? null : prepareConversionImage(result.filePaths[0])
   })
   ipcMain.handle(IPC.prepareConversionImage, (_event, path: unknown) => prepareConversionImage(path))
-  ipcMain.handle(IPC.convertImage, (_event, request: ConversionRequest) => convertImage(request))
-  ipcMain.handle(IPC.saveQr, (_event, request: SaveQrRequest) => saveQr(request))
+  ipcMain.handle(IPC.convertImage, (_event, request: ConversionRequest) => operation(convertImage(request)))
+  ipcMain.handle(IPC.saveQr, (_event, request: SaveQrRequest) => operation(saveQr(request)))
   ipcMain.handle(IPC.chooseTextFile, () => importTextWithLimits())
   ipcMain.handle(IPC.getHistory, () => historyStore.get())
   ipcMain.handle(IPC.clearHistory, async (): Promise<HistoryRecord[]> => {
@@ -576,7 +630,7 @@ function registerIpc(): void {
     if (busyApiCheck) return apiStatus
     busyApiCheck = true
     try {
-      const engine: QrCodeEngine = new CaoliaoQrEngine(configStore.get().api)
+      const engine = new CaoliaoQrEngine(configStore.get().api, validateOnlinePng)
       apiStatus = await engine.health()
       return apiStatus
     } finally {
@@ -629,14 +683,15 @@ function registerIpc(): void {
       properties: ['openDirectory', 'createDirectory']
     })
     if (result.canceled || !result.filePaths[0]) return null
-    const message = await configStore.setDataRoot(result.filePaths[0])
-    return { changed: true, message }
+    const directory = result.filePaths[0]
+    pendingMigration = () => configStore.setDataRoot(directory)
+    return { changed: false, message: '将配置、历史和小程序码关联迁至 ' + directory + '。目标中已有的不同文件会先备份。确定迁移并重启吗？' }
   })
 
-  ipcMain.handle(IPC.resetDataDirectory, async (): Promise<DataRootChange> => ({
-    changed: true,
-    message: await configStore.resetDataRoot()
-  }))
+  ipcMain.handle(IPC.resetDataDirectory, async (): Promise<DataRootChange> => {
+    pendingMigration = () => configStore.resetDataRoot()
+    return { changed: false, message: '确认重启后迁回程序目录' }
+  })
 
   ipcMain.handle(IPC.openOutputDirectory, async (_event, kind: unknown) => {
     if (kind === 'rebuilt' && lastRebuiltPath) {
@@ -658,7 +713,12 @@ function registerIpc(): void {
   ipcMain.handle(IPC.openExternal, (_event, url: unknown) =>
     shell.openExternal(validateExternalUrl(url))
   )
-  ipcMain.handle(IPC.openPath, (_event, target: unknown) => shell.openPath(String(target ?? '')))
+  ipcMain.handle(IPC.openPath, async (_event, target: unknown) => {
+    const opened = typeof target === 'string' && Boolean(target) && await exists(target) &&
+      await shell.openPath(target).then((error) => !error, () => false)
+    if (!opened) send(IPC.toast, '无法打开，请检查文件是否已移动或是否有访问权限')
+    return opened
+  })
   ipcMain.handle(IPC.showInFolder, (_event, target: unknown) => {
     shell.showItemInFolder(String(target ?? ''))
   })
@@ -666,8 +726,35 @@ function registerIpc(): void {
     clipboard.writeText(String(text ?? ''))
   })
   ipcMain.handle(IPC.restart, () => {
-    app.relaunch()
-    app.exit(0)
+    restartRequested = true
+    rendererWindow().close()
+  })
+  ipcMain.handle(IPC.finishClose, async (_event, ready: boolean) => {
+    if (!closeRequested) return
+    clearTimeout(closeTimer)
+    if (!ready || busySave || busyGenerate || busyRebuild) {
+      closeRequested = restartRequested = false
+      if (ready) send(IPC.toast, '正在处理文件，请完成后再关闭窗口')
+      return
+    }
+    await Promise.all([historyStore.flush(), miniLinkStore.flush()])
+    if (restartRequested && pendingMigration) {
+      // Commit the switch only after confirmation, with all local writes drained.
+      const migrate = pendingMigration
+      pendingMigration = undefined
+      const window = rendererWindow()
+      window.setEnabled(false)
+      let message: string
+      try {
+        message = await migrate()
+      } finally {
+        window.setEnabled(true)
+      }
+      dialog.showMessageBoxSync(window, { type: 'info', title: '数据迁移完成', message, buttons: ['立即重启'] })
+    }
+    allowClose = true
+    if (restartRequested) app.relaunch()
+    mainWindow?.close()
   })
   ipcMain.handle(IPC.minimizeWindow, () => rendererWindow().minimize())
   ipcMain.handle(IPC.toggleMaximizeWindow, (): WindowState => {
@@ -700,7 +787,7 @@ function createWindow(): void {
       nodeIntegration: false,
       sandbox: true,
       webSecurity: true,
-      devTools: isDevelopment
+      devTools: Boolean(developmentUrl)
     }
   })
 
@@ -712,6 +799,25 @@ function createWindow(): void {
   mainWindow.on('unmaximize', () => send(IPC.windowStateChanged, windowState()))
   mainWindow.on('enter-full-screen', () => send(IPC.windowStateChanged, windowState()))
   mainWindow.on('leave-full-screen', () => send(IPC.windowStateChanged, windowState()))
+  mainWindow.on('close', (event) => {
+    if (allowClose || !mainWindow || mainWindow.webContents.isCrashed() || mainWindow.webContents.isLoadingMainFrame()) return
+    event.preventDefault()
+    if (closeRequested) return
+    closeRequested = true
+    send(IPC.prepareClose, null)
+    // A crashed startup or a renderer without an active workspace cannot acknowledge.
+    closeTimer = setTimeout(() => {
+      if (closeRequested && !allowClose && mainWindow) {
+        closeRequested = restartRequested = false
+        void dialog.showMessageBox(mainWindow, {
+          type: 'warning', message: '窗口未响应，尚未确认设置已保存。', buttons: ['继续等待', '强制关闭'], cancelId: 0
+        }).then(({ response }) => {
+          if (response === 1) mainWindow?.destroy()
+        })
+      }
+    }, 10000)
+    closeTimer.unref()
+  })
   mainWindow.on('closed', () => {
     mainWindow = null
   })
@@ -722,8 +828,8 @@ function createWindow(): void {
   })
   mainWindow.webContents.on('will-navigate', (event) => event.preventDefault())
 
-  if (process.env.ELECTRON_RENDERER_URL) {
-    void mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL)
+  if (developmentUrl) {
+    void mainWindow.loadURL(developmentUrl)
   } else {
     void mainWindow.loadFile(join(moduleDirectory, '../renderer/index.html'))
   }
@@ -737,6 +843,7 @@ async function initialize(): Promise<void> {
     dataRootOverride: process.env.QRTOOL_DATA_ROOT
   })
   historyStore = new HistoryStore(configStore.configDir, configStore.get().historyLimit)
+  miniLinkStore = new MiniLinkStore(configStore.configDir)
   await historyStore.load()
   announcementStore = new AnnouncementStore(join(resourcesDirectory(), '开发公告.md'))
 
@@ -768,6 +875,7 @@ if (!singleInstance) {
       app.quit()
     }
   })
+  app.on('will-quit', stopImageWorker)
   app.on('window-all-closed', () => app.quit())
 }
 

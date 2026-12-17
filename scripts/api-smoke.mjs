@@ -2,14 +2,13 @@ import { readFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
-const imagePath =
-  process.argv[2] || 'X:\\收款码\\二维码_wxp___f2f030Up5QseLR.png'
+const imagePath = process.argv[2] || path.join(import.meta.dirname, '..', 'tests', 'fixtures', 'qr-sample.png')
 const baseUrl = (process.env.QRTOOL_API_BASE_URL || 'https://api.2dcode.biz/v1').replace(
   /\/+$/,
   ''
 )
 const apiKey = (process.env.QRTOOL_API_KEY || '').trim()
-const headers = { 'User-Agent': 'EzQR-Tools/7.4.0' }
+const headers = { 'User-Agent': 'EzQR-Tools/7.5.0' }
 if (apiKey) headers.Authorization = `Bearer ${apiKey}`
 
 async function decode(filePath) {
@@ -49,7 +48,7 @@ try {
   console.log('[1/3] decoding', imagePath)
   const contents = await decode(imagePath)
   if (!contents.length) throw new Error('No QR code was detected')
-  console.log('      content:', contents[0])
+  console.log('      decoded characters:', contents[0].length)
 
   console.log('[2/3] regenerating')
   const output = path.join(directory, 'rebuilt.png')

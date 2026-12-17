@@ -2,6 +2,7 @@ import type { ReactNode } from 'react'
 import { PlasmaCanvas, PlasmaProvider } from '@cruxgarden/plasma-ui'
 import type { AppearanceSettings } from '../../../shared/types'
 import { paletteMood } from '../lib/appearance'
+import { useLiquidCanvas, useMediaQuery } from '../lib/useAppearanceTheme'
 import { useSoftBackground } from '../lib/useSoftBackground'
 
 interface PlasmaShellProps {
@@ -16,7 +17,9 @@ export function PlasmaShell({
   children
 }: PlasmaShellProps): React.JSX.Element {
   const material = appearance.material
-  const softBackground = useSoftBackground(backgroundImageUrl)
+  const liquid = useLiquidCanvas(appearance)
+  const reduced = useMediaQuery('(prefers-reduced-motion: reduce)')
+  const softBackground = useSoftBackground(liquid ? backgroundImageUrl : '')
   return (
     <PlasmaProvider
       mood={paletteMood(appearance.palette)}
@@ -33,22 +36,28 @@ export function PlasmaShell({
       dispersion={material.dispersion}
       highlight={material.highlight}
       viscosity={material.viscosity}
-      stretch={0.35}
-      flow={0.04}
+      stretch={reduced ? 0 : 0.35}
+      flow={0}
       rim={0.55}
       rimWidth={0.7}
-      shimmer={0.22}
+      shimmer={0}
       glow={0.55}
       wash={0.32}
       grain={0.04}
       pointerDrop={false}
-      pointerPull
+      pointerPull={!reduced}
       quality={1}
       maxSurfaces={12}
-      preserveDrawingBuffer
       canvas={false}
     >
-      <PlasmaCanvas className="plasma-ground" zIndex={-1} />
+      {liquid && <PlasmaCanvas className="plasma-ground" zIndex={-1} />}
+      {appearance.style === 'glass' && (
+        <div className="glass-scene" aria-hidden="true">
+          {backgroundImageUrl && <img src={backgroundImageUrl} alt="" />}
+          <span className="glass-orb" />
+          <span className="glass-orb" />
+        </div>
+      )}
       <div
         className="plasma-appearance"
         data-palette={appearance.palette}

@@ -10,7 +10,7 @@ interface MediaEntry {
   createdAt: number
 }
 
-export type PreviewSlot = 'background' | 'generated' | 'rebuilt' | 'rebuild-source' | 'decode-source' |
+export type PreviewSlot = 'background' | 'generated' | 'square' | 'rebuilt' | 'rebuild-source' | 'decode-source' |
   'convert-source' | 'convert-result'
 
 const MIME_BY_EXTENSION: Record<string, string> = {
@@ -40,7 +40,12 @@ export class MediaStore {
   private add(entry: MediaEntry, preview?: PreviewSlot): string {
     const token = randomUUID()
     this.entries.set(token, entry)
-    if (preview) this.previews.set(preview, token)
+    if (preview) {
+      const previous = this.previews.get(preview)
+      // An obsolete raster can otherwise keep tens of MiB alive for 40 operations.
+      if (previous && this.entries.get(previous)?.data) this.entries.delete(previous)
+      this.previews.set(preview, token)
+    }
     while (this.entries.size > this.maxEntries) {
       const retained = new Set(this.previews.values())
       const oldest = [...this.entries.keys()].find((key) => !retained.has(key))

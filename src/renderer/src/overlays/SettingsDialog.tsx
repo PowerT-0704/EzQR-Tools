@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Plasma } from '@cruxgarden/plasma-ui'
+import { navigateVerticalTabs, Plasma } from '../components/GlassControls'
 import {
   MATERIAL_LIMITS,
   PLASMA_UI_WEBSITE_URL,
@@ -53,11 +53,31 @@ const CATEGORIES: Array<{
   label: string
   description: string
 }> = [
-  { id: 'appearance', label: '外观与背景', description: '浅色氛围和背景图片' },
+  { id: 'appearance', label: '外观与背景', description: '界面风格、配色与背景' },
   { id: 'material', label: '玻璃材质', description: '透明度、折射和光感' },
   { id: 'api', label: '接口与保存', description: '处理引擎、参数与保存' },
   { id: 'data', label: '数据与关于', description: '数据目录和版本信息' }
 ]
+
+const STYLES = [
+  { id: 'liquid', name: '经典液态玻璃', detail: '柔和彩光与动态折射' },
+  { id: 'glass', name: '玻璃拟态', detail: '通透边缘与局部磨砂' }
+] as const
+
+function StylePreview({ style }: { style: 'liquid' | 'glass' }): React.JSX.Element {
+  return (
+    <span className="style-preview" data-preview={style} aria-hidden="true">
+      <span className="sample-bar"><i /><i /><i /></span>
+      <span className="sample-nav"><i /><i /><i /></span>
+      <span className="sample-task"><i /><i /><i /></span>
+      <span className="sample-preview">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+          <path d="M3 3h6v6H3zM15 3h6v6h-6zM3 15h6v6H3zM14 14h3v3h4m-7 1v3h3m3-9h2m-2 9h2" />
+        </svg>
+      </span>
+    </span>
+  )
+}
 
 function SliderField({
   label,
@@ -138,6 +158,8 @@ export function SettingsDialog({
   const [category, setCategory] = useState<SettingsCategory>('appearance')
   const [apiKey, setApiKey] = useState('')
   const material = settings.appearance.material
+  const style = settings.appearance.style ?? 'liquid'
+  const glass = style === 'glass'
   const electronVersion = window.navigator.userAgent.match(/Electron\/([\d.]+)/)?.[1] ?? ''
   const activeCategory = Math.max(
     0,
@@ -183,7 +205,9 @@ export function SettingsDialog({
           <div
             className="settings-nav-track"
             role="tablist"
+            aria-label="设置分类"
             aria-orientation="vertical"
+            onKeyDown={navigateVerticalTabs}
             style={{ '--active-setting': activeCategory } as React.CSSProperties}
           >
             <span className="settings-nav-thumb" aria-hidden="true" />
@@ -193,6 +217,7 @@ export function SettingsDialog({
                 id={`settings-tab-${item.id}`}
                 type="button"
                 role="tab"
+                tabIndex={category === item.id ? 0 : -1}
                 aria-selected={category === item.id}
                 aria-controls={`settings-panel-${item.id}`}
                 className={category === item.id ? 'active' : ''}
@@ -206,6 +231,7 @@ export function SettingsDialog({
         </nav>
 
         <div
+          key={category}
           className="settings-pane"
           id={`settings-panel-${category}`}
           role="tabpanel"
@@ -215,44 +241,83 @@ export function SettingsDialog({
             <section className="settings-section">
               <header className="settings-section-header">
                 <div>
-                  <span className="section-kicker">浅色氛围</span>
-                  <h3>选择界面色调</h3>
-                  <p>三种低饱和背景会实时应用到主界面和弹窗。</p>
+                  <h3>界面风格</h3>
+                  <p>点选预览卡即可切换，当前输入和处理结果会保留。</p>
                 </div>
               </header>
 
-              <div className="palette-grid">
-                {(Object.keys(PALETTE_DEFINITIONS) as PaletteName[]).map((palette) => {
-                  const definition = PALETTE_DEFINITIONS[palette]
-                  return (
-                    <button
-                      key={palette}
-                      type="button"
-                      className={`palette-card ${settings.appearance.palette === palette ? 'active' : ''}`}
-                      onClick={() => onPatch({ appearance: { palette } })}
-                    >
-                      <span className="palette-swatches" aria-hidden="true">
-                        {definition.swatches.map((color) => (
-                          <i key={color} style={{ background: color }} />
-                        ))}
-                      </span>
-                      <span>
-                        <strong>{definition.label}</strong>
-                        <small>{definition.description}</small>
-                      </span>
-                      <span className="palette-check">
-                        {settings.appearance.palette === palette ? '已选择' : '选择'}
-                      </span>
-                    </button>
-                  )
-                })}
+              <div className="style-grid" role="group" aria-label="界面风格">
+                {STYLES.map((item) => (
+                  <button
+                    type="button"
+                    key={item.id}
+                    aria-label={item.name}
+                    aria-pressed={style === item.id}
+                    className="style-option"
+                    onClick={() => onPatch({ appearance: { style: item.id } })}
+                  >
+                    <StylePreview style={item.id} />
+                    <span className="style-caption">
+                      <strong>{item.name}</strong>
+                      <small>{item.detail}</small>
+                    </span>
+                    <span className="style-check" aria-hidden="true">✓</span>
+                  </button>
+                ))}
               </div>
+
+              {glass ? (
+                <div className="setting-panel setting-row tone-row">
+                  <div>
+                    <strong>明暗配色</strong>
+                    <p>跟随系统时，界面随 Windows 配色自动切换。</p>
+                  </div>
+                  <Segmented
+                    label="明暗配色"
+                    value={settings.appearance.tone ?? 'light'}
+                    items={[
+                      { value: 'light', label: '浅色' },
+                      { value: 'dark', label: '深色' },
+                      { value: 'system', label: '跟随系统' }
+                    ]}
+                    onChange={(tone) => onPatch({ appearance: { tone } })}
+                  />
+                </div>
+              ) : (
+                <div className="palette-grid" role="group" aria-label="经典界面色调">
+                  {(Object.keys(PALETTE_DEFINITIONS) as PaletteName[]).map((palette) => {
+                    const definition = PALETTE_DEFINITIONS[palette]
+                    return (
+                      <button
+                        key={palette}
+                        type="button"
+                        aria-pressed={settings.appearance.palette === palette}
+                        className={`palette-card ${settings.appearance.palette === palette ? 'active' : ''}`}
+                        onClick={() => onPatch({ appearance: { palette } })}
+                      >
+                        <span className="palette-swatches" aria-hidden="true">
+                          {definition.swatches.map((color) => (
+                            <i key={color} style={{ background: color }} />
+                          ))}
+                        </span>
+                        <span>
+                          <strong>{definition.label}</strong>
+                          <small>{definition.description}</small>
+                        </span>
+                        <span className="palette-check">
+                          {settings.appearance.palette === palette ? '已选择' : '选择'}
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
 
               <div className="setting-panel light-panel">
                 <div className="setting-row">
                   <div>
                     <strong>自定义背景图片</strong>
-                    <p>图片会先柔化并叠加白色遮罩，保持整体浅色对比。</p>
+                    <p>背景图会自动柔化，保持文字清晰。仅在本机使用。</p>
                   </div>
                   <div className="setting-inline-actions">
                     <button type="button" className="secondary-button" onClick={onChooseBackground}>
@@ -271,14 +336,13 @@ export function SettingsDialog({
                 <code className="setting-path" title={settings.backgroundImageName}>
                   {settings.backgroundImageName
                     ? truncateMiddle(settings.backgroundImageName, 72)
-                    : '当前使用动态浅色氛围背景'}
+                    : glass ? '当前使用玻璃拟态背景' : '当前使用经典配色背景'}
                 </code>
               </div>
 
               <div className="settings-tip-card">
-                <strong>浅色界面说明</strong>
-                <p>三种氛围只改变低饱和背景和强调色，白色玻璃卡片始终保持清晰分层。</p>
-                <p>如果选择自定义图片，程序会先柔化并叠加白色遮罩，避免暗色图片影响文字可读性。</p>
+                <strong>自定义玻璃材质</strong>
+                <p>在「玻璃材质」中调整磨砂、光感和动效。外观设置不会改变二维码的颜色与导出效果。</p>
               </div>
             </section>
           )}
@@ -288,8 +352,8 @@ export function SettingsDialog({
               <header className="settings-section-header material-heading">
                 <div>
                   <span className="section-kicker">实时材质</span>
-                  <h3>调整液态玻璃观感</h3>
-                  <p>所有调整会立即同步到主画布和右侧预览。</p>
+                  <h3>{glass ? '调整玻璃拟态观感' : '调整液态玻璃观感'}</h3>
+                  <p>拖动滑块即可预览。启用系统减少透明或高对比度时，部分效果会暂停。</p>
                 </div>
                 <button
                   type="button"
@@ -309,8 +373,8 @@ export function SettingsDialog({
                   lean={false}
                 >
                   <span className="preview-surface-label">实时材质预览</span>
-                  <strong>轻盈、清晰、保持距离</strong>
-                  <p>表面之间不再融合，保留折射和柔和边缘光。</p>
+                  <strong>{glass ? '玻璃拟态' : '经典液态玻璃'}</strong>
+                  <p>{glass ? '透过细腻磨砂感受背景与边缘光。' : '移动鼠标查看折射与边缘高光。'}</p>
                   <div className="preview-control-demo">
                     <span className="demo-pill">按钮预览</span>
                     <span className="demo-line" />
@@ -322,7 +386,7 @@ export function SettingsDialog({
               <div className="material-controls">
                 <SliderField
                   label="背景模糊"
-                  description="柔化整个浅色背景，过高的值会增加显卡开销。"
+                  description={glass ? '调整导航栏、标题栏与弹窗背后的模糊范围。' : '柔化整个浅色背景，过高的值会增加显卡开销。'}
                   value={material.backgroundBlur}
                   min={MATERIAL_LIMITS.backgroundBlur.min}
                   max={MATERIAL_LIMITS.backgroundBlur.max}
@@ -332,7 +396,7 @@ export function SettingsDialog({
                 />
                 <SliderField
                   label="边缘折射"
-                  description="控制玻璃边缘对背后背景的弯折强度。"
+                  description={glass ? '通过内缘明暗的宽度模拟玻璃的折光。' : '控制玻璃边缘对背后背景的弯折强度。'}
                   value={material.refraction}
                   min={MATERIAL_LIMITS.refraction.min}
                   max={MATERIAL_LIMITS.refraction.max}
@@ -352,7 +416,7 @@ export function SettingsDialog({
                 />
                 <SliderField
                   label="高光强度"
-                  description="控制表面随鼠标移动产生的柔和高光。"
+                  description={glass ? '调整面板上沿的柔和高光。' : '控制表面随鼠标移动产生的柔和高光。'}
                   value={material.highlight}
                   min={MATERIAL_LIMITS.highlight.min}
                   max={MATERIAL_LIMITS.highlight.max}
@@ -382,7 +446,7 @@ export function SettingsDialog({
                 />
                 <SliderField
                   label="动效阻尼"
-                  description="控制按钮和表面跟随指针时的回弹速度。"
+                  description={glass ? '控制鼠标悬停时按钮光泽划过的速度。' : '控制按钮和表面跟随指针时的回弹速度。'}
                   value={material.viscosity}
                   min={MATERIAL_LIMITS.viscosity.min}
                   max={MATERIAL_LIMITS.viscosity.max}

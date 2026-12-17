@@ -1,8 +1,10 @@
-import { afterEach, describe, expect, it } from 'vitest'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import * as atomic from '../src/main/services/atomic-file'
 import { ConfigStore, sanitizeConfig } from '../src/main/services/config-store'
+import { MiniLinkStore, prepareSquare } from '../src/main/services/mini-links'
 
 const temporaryDirectories: string[] = []
 
@@ -13,6 +15,7 @@ async function temporaryDirectory(prefix: string): Promise<string> {
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks()
   await Promise.all(
     temporaryDirectories.splice(0).map((directory) =>
       rm(directory, { recursive: true, force: true })
@@ -72,6 +75,32 @@ describe('ConfigStore', () => {
     const store = await ConfigStore.create({ programDir, userDataDir })
     expect(store.get().schemaVersion).toBe(2)
     expect(store.warnings.some((warning) => warning.includes('配置文件损坏'))).toBe(true)
+    const backup = (await readdir(store.configDir)).find((name) => name.startsWith('config-backup-'))!
+    expect(await readFile(path.join(store.configDir, backup), 'utf8')).toBe('{broken')
+    expect(store.warnings[0]).toContain(backup)
+  })
+
+  it('does not classify a failed schema upgrade write as corrupt or retry it with defaults', async () => {
+    const programDir = await temporaryDirectory('qrtool-upgrade-')
+    const directory = path.join(programDir, 'config')
+    await mkdir(directory)
+    const source = '\uFEFF' + JSON.stringify({ schemaVersion: 1, historyLimit: 35 })
+    await writeFile(path.join(directory, 'config.json'), source)
+    const save = vi.spyOn(ConfigStore.prototype, 'save').mockRejectedValueOnce(new Error('disk full'))
+    await expect(ConfigStore.create({ programDir, userDataDir: programDir })).rejects.toThrow('disk full')
+    expect(save).toHaveBeenCalledOnce()
+    expect(await readdir(directory)).toEqual(['config.json'])
+    expect(await readFile(path.join(directory, 'config.json'), 'utf8')).toBe(source)
+  })
+
+  it('never overwrites a damaged file if the backup fails', async () => {
+    const programDir = await temporaryDirectory('qrtool-bad-backup-')
+    const directory = path.join(programDir, 'config')
+    await mkdir(directory)
+    await writeFile(path.join(directory, 'config.json'), 'null')
+    vi.spyOn(ConfigStore.prototype, 'backupCorruptCopy').mockRejectedValueOnce(new Error('backup failed'))
+    await expect(ConfigStore.create({ programDir, userDataDir: programDir })).rejects.toThrow('backup failed')
+    expect(await readFile(path.join(directory, 'config.json'), 'utf8')).toBe('null')
   })
 
   it('migrates v1 dark appearance to a light palette without losing data', async () => {
@@ -166,6 +195,136 @@ describe('ConfigStore', () => {
     const restored = await store.resetDataRoot()
     expect(restored).toContain('恢复为程序目录')
     await expect(readFile(path.join(programDir, 'data_dir.txt'), 'utf8')).rejects.toThrow()
+  })
+})
+
+describe('data directory migration', () => {
+  async function setup() {
+    const programDir = await temporaryDirectory('qrtool-origin-')
+    const destination = await temporaryDirectory('qrtool-destination-')
+    const options = { programDir, userDataDir: programDir }
+    const store = await ConfigStore.create(options)
+    const directory = path.join(destination, 'config')
+    await mkdir(directory)
+    return {
+      store, options, destination, directory,
+      pointer: path.join(programDir, 'data_dir.txt'),
+      config: path.join(directory, 'config.json'),
+      history: path.join(directory, 'history.json'),
+      sourceHistory: path.join(store.configDir, 'history.json')
+    }
+  }
+
+  it('backs up different destination files byte for byte and prevents inherited history', async () => {
+    const { store, options, destination, directory, config, history } = await setup()
+    const previous = Buffer.from([0xff, 0x80, 0x41])
+    const oldHistory = '[{"content":"previous user"}]'
+    await writeFile(config, previous)
+    await writeFile(history, oldHistory)
+    await writeFile(path.join(directory, 'other.txt'), 'unrelated')
+    const message = await store.setDataRoot(destination)
+    const backups = (await readdir(directory)).filter((name) => name.startsWith('migration-backup-'))
+    expect(backups).toHaveLength(1)
+    const backup = path.join(directory, backups[0]!)
+    expect(message).toContain(backup)
+    expect(await readFile(path.join(backup, 'config.json'))).toEqual(previous)
+    expect(await readFile(path.join(backup, 'history.json'), 'utf8')).toBe(oldHistory)
+    expect(await readFile(config)).toEqual(await readFile(store.configPath))
+    expect(JSON.parse(await readFile(history, 'utf8'))).toEqual([])
+    expect(await readFile(path.join(directory, 'other.txt'), 'utf8')).toBe('unrelated')
+    expect((await ConfigStore.create(options)).dataRoot).toBe(destination)
+    expect(await store.setDataRoot(destination)).not.toContain('备份')
+  })
+
+  it('backs up only changed files on reset and retains the old custom data', async () => {
+    const { store, options, destination, pointer, sourceHistory, history } = await setup()
+    await writeFile(sourceHistory, '[{"content":"first"}]')
+    await store.setDataRoot(destination)
+    const custom = await ConfigStore.create(options)
+    await writeFile(history, '[{"content":"new"}]')
+    const message = await custom.resetDataRoot()
+    const backup = (await readdir(store.configDir)).find((name) => name.startsWith('migration-backup-'))!
+    const backupPath = path.join(store.configDir, backup)
+    expect(message).toContain(backupPath)
+    expect(await readdir(backupPath)).toEqual(['history.json'])
+    expect(await readFile(path.join(backupPath, 'history.json'), 'utf8')).toContain('first')
+    expect(await readFile(sourceHistory, 'utf8')).toContain('new')
+    expect(await readFile(history)).toEqual(await readFile(sourceHistory))
+    await expect(readFile(pointer)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('moves verified links on restart, backs up old links and migrates removals on reset', async () => {
+    const { store, options, destination, directory } = await setup()
+    const payload = 'unique-mini-code'
+    const content = 'https://example.test/confirmed'
+    const square = prepareSquare({ content, squareLink: true, miniPayload: payload })!
+    const links = new MiniLinkStore(store.configDir)
+    await links.run({ action: 'confirm', payload, recordId: 'id' }, { id: 'id', square })
+    const file = path.join(directory, 'mini-links.json')
+    await writeFile(file, 'old destination')
+    await store.setDataRoot(destination)
+    const backup = (await readdir(directory)).find((name) => name.startsWith('migration-backup-'))!
+    expect(await readFile(path.join(directory, backup, 'mini-links.json'), 'utf8')).toBe('old destination')
+    const custom = await ConfigStore.create(options)
+    const migrated = new MiniLinkStore(custom.configDir)
+    await expect(migrated.run({ action: 'lookup', payload })).resolves.toMatchObject({ content })
+    await migrated.run({ action: 'forget', payload })
+    await custom.resetDataRoot()
+    const restored = await ConfigStore.create(options)
+    await expect(new MiniLinkStore(restored.configDir).run({ action: 'lookup', payload })).resolves.toBeNull()
+  })
+
+  it('does not inherit a previous profile’s links from the migration destination', async () => {
+    const { store, destination, directory } = await setup()
+    const file = path.join(directory, 'mini-links.json')
+    await writeFile(file, 'previous profile')
+    await store.setDataRoot(destination)
+    expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({})
+  })
+
+  it.each(['config', 'history', 'mini-links'])('stops before touching any destination file for damaged source %s', async (kind) => {
+    const { store, destination, config, history, pointer, sourceHistory } = await setup()
+    await writeFile(config, 'keep config')
+    await writeFile(history, 'keep history')
+    const source = kind === 'mini-links' ? path.join(store.configDir, 'mini-links.json') :
+      kind === 'config' ? store.configPath : sourceHistory
+    await writeFile(source, kind === 'mini-links' ? '{"bad-id":{}}' : '{broken')
+    await expect(store.setDataRoot(destination)).rejects.toThrow(/已损坏/)
+    expect(await readFile(config, 'utf8')).toBe('keep config')
+    expect(await readFile(history, 'utf8')).toBe('keep history')
+    await expect(readFile(pointer)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('finishes all backups before replacing either destination file', async () => {
+    const { store, destination, config, history, pointer } = await setup()
+    await writeFile(config, 'keep config')
+    await writeFile(history, 'keep history')
+    const write = atomic.writeBufferAtomic
+    vi.spyOn(atomic, 'writeBufferAtomic').mockImplementation(async (file, data, overwrite) => {
+      if (file.includes('migration-backup-') && file.endsWith('history.json')) throw new Error('backup full')
+      return write(file, data, overwrite)
+    })
+    await expect(store.setDataRoot(destination)).rejects.toThrow(/backup full/)
+    expect(await readFile(config, 'utf8')).toBe('keep config')
+    expect(await readFile(history, 'utf8')).toBe('keep history')
+    await expect(readFile(pointer)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('rolls back replacement and creation together when the directory pointer cannot be saved', async () => {
+    const { store, destination, directory, config, history, pointer, sourceHistory } = await setup()
+    const original = await readFile(store.configPath)
+    await writeFile(config, 'keep config')
+    const links = path.join(directory, 'mini-links.json')
+    await writeFile(links, 'keep links')
+    await writeFile(sourceHistory, '[{"content":"new history"}]')
+    await writeFile(pointer, store.dataRoot)
+    vi.spyOn(atomic, 'writeTextAtomic').mockRejectedValueOnce(new Error('pointer read only'))
+    await expect(store.setDataRoot(destination)).rejects.toThrow(/pointer read only/)
+    expect(await readFile(config, 'utf8')).toBe('keep config')
+    expect(await readFile(links, 'utf8')).toBe('keep links')
+    await expect(readFile(history)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(await readFile(store.configPath)).toEqual(original)
+    expect(await readFile(pointer, 'utf8')).toBe(store.dataRoot)
   })
 })
 
